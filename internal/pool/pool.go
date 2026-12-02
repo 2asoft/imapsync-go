@@ -22,7 +22,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hilli/imapsync-go/internal/imapx"
@@ -363,6 +366,7 @@ func (p *Pool) ready(ctx context.Context, mailbox string) (*conn, error) {
 	// messages uncopied — while every short folder in the same run finished. So
 	// a reused connection gets exactly one fresh dial before the error stands.
 	if !reused {
+		p.discard()
 		return nil, fmt.Errorf("selecting %q: %w", mailbox, err)
 	}
 
@@ -550,7 +554,7 @@ func (p *Pool) trimIdleLocked() []*conn {
 // connections, while the token is what stops another worker opening a
 // replacement.
 func (p *Pool) put(c *conn, err error) {
-	discard := errors.Is(err, imapx.ErrConnectionBroken)
+	discard := isDeadConnection(err)
 
 	p.mu.Lock()
 	if err == nil {
@@ -583,6 +587,28 @@ func (p *Pool) put(c *conn, err error) {
 	if err == nil {
 		p.grow()
 	}
+}
+
+// isDeadConnection reports whether err means the underlying connection can no
+// longer be trusted and must be closed instead of returned to the idle list.
+func isDeadConnection(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, imapx.ErrConnectionBroken) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
 }
 
 // grow gives back one connection's worth of the capacity a shrink took away.

@@ -341,6 +341,12 @@ func TestGrowthIsDrivenByWorkFinishing(t *testing.T) {
 	}
 }
 
+// stubConn satisfies Close for white-box governor tests that construct &conn{}
+// directly without dialling.
+type stubConn struct{ imapx.Conn }
+
+func (stubConn) Close() error { return nil }
+
 // TestAFailedLeaseDoesNotWidenThePool. The evidence for widening is work that
 // succeeded. A lease that came back with an error is the opposite.
 func TestAFailedLeaseDoesNotWidenThePool(t *testing.T) {
@@ -358,7 +364,7 @@ func TestAFailedLeaseDoesNotWidenThePool(t *testing.T) {
 	now = now.Add(growQuiet + growStep)
 
 	<-p.tokens
-	p.put(&conn{}, io.ErrUnexpectedEOF)
+	p.put(&conn{c: stubConn{}}, io.ErrUnexpectedEOF)
 
 	if got := p.Width(); got != 4 {
 		t.Errorf("Width() = %d after a lease failed, want it held at 4", got)

@@ -3,9 +3,12 @@ package pool_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -288,6 +291,87 @@ func TestABrokenConnectionIsNotReused(t *testing.T) {
 	}
 	if d.count() != 2 {
 		t.Errorf("dialled %d connections, want a replacement to have been dialled", d.count())
+	}
+}
+
+func TestTransportErrorsDiscardTheConnection(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "EOF", err: fmt.Errorf("fetching body: %w", io.EOF)},
+		{name: "UnexpectedEOF", err: fmt.Errorf("fetching body: %w", io.ErrUnexpectedEOF)},
+		{name: "NetClosed", err: fmt.Errorf("fetching body: %w", net.ErrClosed)},
+		{name: "ECONNRESET", err: fmt.Errorf("fetching body: %w", syscall.ECONNRESET)},
+		{name: "EPIPE", err: fmt.Errorf("fetching body: %w", syscall.EPIPE)},
+		{name: "DeadlineExceeded", err: fmt.Errorf("fetching body: %w", context.DeadlineExceeded)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange
+			d := &dialer{}
+			p := newPool(t, 1, d)
+			first, err := p.Acquire(context.Background(), "INBOX")
+			if err != nil {
+				t.Fatalf("Acquire: %v", err)
+			}
+			dead := first.Conn().(*fakeConn)
+
+			// Act
+			first.Release(tc.err)
+			second, err := p.Acquire(context.Background(), "INBOX")
+			if err != nil {
+				t.Fatalf("Acquire after %s: %v", tc.name, err)
+			}
+			defer second.Release(nil)
+
+			// Assert
+			if closed, _ := dead.counts(); closed != 1 {
+				t.Errorf("dead connection closed %d times, want 1", closed)
+			}
+			if second.Conn() == dead {
+				t.Errorf("the dead connection was handed out again after %s", tc.name)
+			}
+			if d.count() != 2 {
+				t.Errorf("dialled %d connections, want 2", d.count())
+			}
+		})
+	}
+}
+
+func TestAFailedSelectOnAFreshConnectionDoesNotLeakOpenCount(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	d := &dialer{selErr: errors.New("no such mailbox")}
+	p := newPool(t, 1, d)
+	if _, err := p.Acquire(context.Background(), "Nope"); err == nil {
+		t.Fatal("want the select failure to surface")
+	}
+	d.selErr = nil
+
+	// Act
+	first, err := p.Acquire(context.Background(), "INBOX")
+	if err != nil {
+		t.Fatalf("Acquire after failed select: %v", err)
+	}
+	healthy := first.Conn()
+	first.Release(nil)
+
+	second, err := p.Acquire(context.Background(), "INBOX")
+	if err != nil {
+		t.Fatalf("second Acquire: %v", err)
+	}
+	defer second.Release(nil)
+
+	// Assert
+	if second.Conn() != healthy {
+		t.Errorf("healthy connection was discarded instead of pooled; dialled %d times, want 2", d.count())
 	}
 }
 
