@@ -16,12 +16,13 @@ import (
 
 // Mailbox is the state of a selected mailbox.
 type Mailbox struct {
-	Name          string
-	NumMessages   uint32
-	UIDNext       uint32
-	UIDValidity   uint32
-	HighestModSeq uint64
-	ReadOnly      bool
+	Name           string
+	NumMessages    uint32
+	UIDNext        uint32
+	UIDValidity    uint32
+	HighestModSeq  uint64
+	ReadOnly       bool
+	PermanentFlags []string
 }
 
 // SelectOptions controls how a mailbox is opened.
@@ -97,6 +98,13 @@ var _ SyncOps = (*conn)(nil)
 
 // Select opens a mailbox and reports the identifiers a sync is fenced by.
 func (c *conn) Select(ctx context.Context, mailbox string, opts SelectOptions) (Mailbox, error) {
+	if err := ctx.Err(); err != nil {
+		return Mailbox{}, fmt.Errorf("selecting %q: %w", mailbox, err)
+	}
+
+	stop, cause := c.guard(ctx)
+	defer stop()
+
 	caps := c.Caps()
 	selectOpts := &imap.SelectOptions{
 		ReadOnly: opts.ReadOnly,
@@ -106,12 +114,12 @@ func (c *conn) Select(ctx context.Context, mailbox string, opts SelectOptions) (
 		CondStore: caps.CondStore,
 	}
 
-	if err := ctx.Err(); err != nil {
-		return Mailbox{}, fmt.Errorf("selecting %q: %w", mailbox, err)
-	}
-
 	data, err := c.c.Select(mailbox, selectOpts).Wait()
+	stop()
 	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return Mailbox{}, fmt.Errorf("selecting %q: %w", mailbox, err)
 	}
 	if data == nil {
@@ -124,13 +132,22 @@ func (c *conn) Select(ctx context.Context, mailbox string, opts SelectOptions) (
 		return Mailbox{}, fmt.Errorf("selecting %q: server reported no UIDVALIDITY", mailbox)
 	}
 
+	var permanentFlags []string
+	if len(data.PermanentFlags) > 0 {
+		permanentFlags = make([]string, 0, len(data.PermanentFlags))
+		for _, f := range data.PermanentFlags {
+			permanentFlags = append(permanentFlags, string(f))
+		}
+	}
+
 	return Mailbox{
-		Name:          mailbox,
-		NumMessages:   data.NumMessages,
-		UIDNext:       uint32(data.UIDNext),
-		UIDValidity:   data.UIDValidity,
-		HighestModSeq: data.HighestModSeq,
-		ReadOnly:      opts.ReadOnly,
+		Name:           mailbox,
+		NumMessages:    data.NumMessages,
+		UIDNext:        uint32(data.UIDNext),
+		UIDValidity:    data.UIDValidity,
+		HighestModSeq:  data.HighestModSeq,
+		ReadOnly:       opts.ReadOnly,
+		PermanentFlags: permanentFlags,
 	}, nil
 }
 
@@ -144,9 +161,14 @@ func (c *conn) CreateFolder(ctx context.Context, name string) error {
 		return fmt.Errorf("creating mailbox %q: %w", name, err)
 	}
 
+	stop, cause := c.guard(ctx)
 	err := c.c.Create(name, nil).Wait()
+	stop()
 	if err == nil {
 		return nil
+	}
+	if gerr := cause(); gerr != nil {
+		return fmt.Errorf("creating mailbox %q: %w", name, gerr)
 	}
 
 	var imapErr *imap.Error
@@ -166,7 +188,13 @@ func (c *conn) SubscribeFolder(ctx context.Context, name string) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("subscribing to mailbox %q: %w", name, err)
 	}
-	if err := c.c.Subscribe(name).Wait(); err != nil {
+	stop, cause := c.guard(ctx)
+	err := c.c.Subscribe(name).Wait()
+	stop()
+	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return fmt.Errorf("subscribing to mailbox %q: %w", name, err)
 	}
 	return nil
@@ -181,8 +209,13 @@ func (c *conn) AllUIDs(ctx context.Context) ([]uint32, error) {
 		return nil, fmt.Errorf("searching for all UIDs: %w", err)
 	}
 
+	stop, cause := c.guard(ctx)
 	data, err := c.c.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
+	stop()
 	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return nil, fmt.Errorf("searching for all UIDs: %w", err)
 	}
 	if data == nil {
@@ -231,6 +264,9 @@ func (c *conn) enumerateUIDs(ctx context.Context) ([]uint32, error) {
 	// Streamed rather than collected: the mailboxes that need this are the
 	// large ones, and holding a buffer per message is how a fix for a bug
 	// becomes a memory-limit breach.
+	stop, cause := c.guard(ctx)
+	defer stop()
+
 	cmd := c.c.Fetch(all, &imap.FetchOptions{UID: true})
 	var uids []uint32
 	for {
@@ -248,7 +284,12 @@ func (c *conn) enumerateUIDs(ctx context.Context) ([]uint32, error) {
 			}
 		}
 	}
-	if err := cmd.Close(); err != nil {
+	err := cmd.Close()
+	stop()
+	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return nil, fmt.Errorf("enumerating UIDs: %w", err)
 	}
 
@@ -293,8 +334,13 @@ func (c *conn) FetchMeta(ctx context.Context, uids []uint32, headerFields []stri
 		}}
 	}
 
+	stop, cause := c.guard(ctx)
 	buffers, err := c.c.Fetch(toUIDSet(uids), opts).Collect()
+	stop()
 	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return nil, fmt.Errorf("fetching metadata for %d messages: %w", len(uids), err)
 	}
 
@@ -340,8 +386,13 @@ func (c *conn) FetchFlags(ctx context.Context, changedSince uint64) ([]FlagSet, 
 	all := imap.UIDSet{}
 	all.AddRange(1, 0)
 
+	stop, cause := c.guard(ctx)
 	buffers, err := c.c.Fetch(all, opts).Collect()
+	stop()
 	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return nil, fmt.Errorf("fetching flags: %w", err)
 	}
 
@@ -372,7 +423,13 @@ func (c *conn) StoreFlags(ctx context.Context, uid uint32, flags []string) error
 	}
 
 	store := &imap.StoreFlags{Op: imap.StoreFlagsSet, Silent: true, Flags: set}
-	if err := c.c.Store(toUIDSet([]uint32{uid}), store, nil).Close(); err != nil {
+	stop, cause := c.guard(ctx)
+	err := c.c.Store(toUIDSet([]uint32{uid}), store, nil).Close()
+	stop()
+	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return fmt.Errorf("storing flags on UID %d: %w", uid, err)
 	}
 	return nil
@@ -397,6 +454,9 @@ func (c *conn) FetchBody(ctx context.Context, uid uint32, w io.Writer) (int64, e
 	opts := &imap.FetchOptions{
 		BodySection: []*imap.FetchItemBodySection{{Peek: true}},
 	}
+	stop, cause := c.guard(ctx)
+	defer stop()
+
 	cmd := c.c.Fetch(toUIDSet([]uint32{uid}), opts)
 
 	var (
@@ -429,10 +489,18 @@ func (c *conn) FetchBody(ctx context.Context, uid uint32, w io.Writer) (int64, e
 
 	// Close drains the command and returns the tagged completion. It must run
 	// even when the copy failed, or the connection is left mid-response.
-	if err := cmd.Close(); err != nil {
+	err := cmd.Close()
+	stop()
+	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return written, fmt.Errorf("fetching body of UID %d: %w", uid, err)
 	}
 	if copyErr != nil {
+		if gerr := cause(); gerr != nil {
+			copyErr = gerr
+		}
 		return written, fmt.Errorf("fetching body of UID %d: %w", uid, copyErr)
 	}
 	if !found {
@@ -474,16 +542,23 @@ func (c *conn) Append(ctx context.Context, mailbox string, msg AppendMessage) (A
 		opts.Flags = append(opts.Flags, imap.Flag(f))
 	}
 
+	stop, cause := c.guard(ctx)
+	defer stop()
+
 	cmd := c.c.Append(mailbox, msg.Size, opts)
 
 	written, copyErr := io.Copy(cmd, msg.Body)
 	closeErr := cmd.Close()
 
 	if written != msg.Size || closeErr != nil {
+		stop()
 		// Only part of the literal reached the server. Waiting for a completion
 		// would block until the process dies, so give up the connection instead
 		// and let the caller open a fresh one.
 		_ = c.c.Close()
+		if gerr := cause(); gerr != nil {
+			return AppendResult{}, fmt.Errorf("appending to %q: %w", mailbox, gerr)
+		}
 		reason := fmt.Sprintf("declared %d bytes but sent %d", msg.Size, written)
 		if copyErr != nil {
 			reason = fmt.Sprintf("%s: %v", reason, copyErr)
@@ -492,12 +567,16 @@ func (c *conn) Append(ctx context.Context, mailbox string, msg AppendMessage) (A
 	}
 
 	data, err := cmd.Wait()
+	stop()
 	if copyErr != nil {
 		// The literal is complete, so the connection is still usable, but the
 		// body was not read cleanly and the message must not count as copied.
 		return AppendResult{}, fmt.Errorf("appending to %q: reading message body: %w", mailbox, copyErr)
 	}
 	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return AppendResult{}, fmt.Errorf("appending to %q: %w", mailbox, err)
 	}
 	if data == nil {
@@ -519,8 +598,13 @@ func (c *conn) SearchHeader(ctx context.Context, field, value string) ([]uint32,
 	criteria := &imap.SearchCriteria{
 		Header: []imap.SearchCriteriaHeaderField{{Key: field, Value: value}},
 	}
+	stop, cause := c.guard(ctx)
 	data, err := c.c.UIDSearch(criteria, nil).Wait()
+	stop()
 	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return nil, fmt.Errorf("searching for header %s: %w", field, err)
 	}
 	if data == nil {
@@ -543,8 +627,13 @@ func (c *conn) Search(ctx context.Context, key searchkey.Key) ([]uint32, error) 
 		return nil, errors.New("searching: no search key was given")
 	}
 
+	stop, cause := c.guard(ctx)
 	data, err := c.c.UIDSearch(key.Criteria(), nil).Wait()
+	stop()
 	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return nil, fmt.Errorf("searching for %s: %w", key, err)
 	}
 	if data == nil {
@@ -583,10 +672,22 @@ func (c *conn) DeleteMessages(ctx context.Context, uids []uint32) error {
 
 	set := toUIDSet(uids)
 	store := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}
-	if err := c.c.Store(set, store, nil).Close(); err != nil {
+	stop, cause := c.guard(ctx)
+	err := c.c.Store(set, store, nil).Close()
+	stop()
+	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return fmt.Errorf("marking %d messages deleted: %w", len(uids), err)
 	}
-	if err := c.c.UIDExpunge(set).Close(); err != nil {
+	stop, cause = c.guard(ctx)
+	err = c.c.UIDExpunge(set).Close()
+	stop()
+	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return fmt.Errorf("expunging %d messages: %w", len(uids), err)
 	}
 	return nil

@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -29,6 +30,11 @@ import (
 
 // DefaultDialTimeout bounds connection establishment.
 const DefaultDialTimeout = 30 * time.Second
+
+// DefaultCommandTimeout bounds a single IMAP command in flight. If a server
+// stalls mid-command or a TCP connection silently dies, the client closes the
+// socket so the worker unblocks and retries on a fresh connection.
+const DefaultCommandTimeout = 5 * time.Minute
 
 // Caps is the subset of server capabilities that affects synchronisation
 // strategy, plus the raw list for diagnostics.
@@ -106,12 +112,17 @@ type DialOptions struct {
 	// Timeout bounds connection establishment. Zero uses DefaultDialTimeout.
 	Timeout time.Duration
 
+	// CommandTimeout bounds a single IMAP command in flight. Zero uses
+	// DefaultCommandTimeout; a negative value disables the per-command timeout.
+	CommandTimeout time.Duration
+
 	// InsecureSkipVerify disables certificate verification. Test use only.
 	InsecureSkipVerify bool
 }
 
 type conn struct {
-	c *imapclient.Client
+	c          *imapclient.Client
+	cmdTimeout time.Duration
 }
 
 var _ Conn = (*conn)(nil)
@@ -141,9 +152,14 @@ func Dial(ctx context.Context, opts DialOptions) (Conn, error) {
 		return nil, fmt.Errorf("credentials for %s: %w", opts.Addr.User, err)
 	}
 
+	cmdTimeout := opts.CommandTimeout
+	if cmdTimeout == 0 {
+		cmdTimeout = DefaultCommandTimeout
+	}
+
 	client, err := establish(dialCtx, opts, clientOpts, tlsConfig, timeout, secret)
 	if err == nil {
-		return &conn{c: client}, nil
+		return &conn{c: client, cmdTimeout: cmdTimeout}, nil
 	}
 
 	// One retry, and only when the credential says it has something better.
@@ -175,7 +191,45 @@ func Dial(ctx context.Context, opts DialOptions) (Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("with renewed credentials: %w", err)
 	}
-	return &conn{c: client}, nil
+	return &conn{c: client, cmdTimeout: cmdTimeout}, nil
+}
+
+// guard watches ctx and the connection's per-command timeout while an IMAP
+// command is in flight. If either fires before stop is called, it closes the
+// underlying client so go-imap's blocked Wait/Next unblocks immediately.
+//
+// A caller cancellation returns ctx.Err() (stopping the run); a per-command
+// timeout wraps ErrConnectionBroken so the pool discards the stalled socket
+// and the syncer retries on a fresh connection.
+func (c *conn) guard(ctx context.Context) (stop func(), cause func() error) {
+	cmdCtx := ctx
+	var cancelTimeout context.CancelFunc
+	if c.cmdTimeout > 0 {
+		cmdCtx, cancelTimeout = context.WithTimeout(ctx, c.cmdTimeout)
+	}
+
+	var fired atomic.Bool
+	stopAfter := context.AfterFunc(cmdCtx, func() {
+		fired.Store(true)
+		_ = c.c.Close()
+	})
+
+	stop = func() {
+		stopAfter()
+		if cancelTimeout != nil {
+			cancelTimeout()
+		}
+	}
+	cause = func() error {
+		if !fired.Load() {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("command timed out after %s: %w", c.cmdTimeout, ErrConnectionBroken)
+	}
+	return stop, cause
 }
 
 // establish makes one complete attempt at a session: transport, TLS, and
@@ -352,13 +406,21 @@ func (c *conn) Caps() Caps {
 	return caps
 }
 
-func (c *conn) Namespaces(_ context.Context) (Namespaces, error) {
+func (c *conn) Namespaces(ctx context.Context) (Namespaces, error) {
 	if !c.Caps().Namespace {
 		return Namespaces{Supported: false}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return Namespaces{}, fmt.Errorf("querying namespaces: %w", err)
+	}
 
+	stop, cause := c.guard(ctx)
 	data, err := c.c.Namespace().Wait()
+	stop()
 	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return Namespaces{}, fmt.Errorf("querying namespaces: %w", err)
 	}
 	if data == nil || len(data.Personal) == 0 {
@@ -373,11 +435,21 @@ func (c *conn) Namespaces(_ context.Context) (Namespaces, error) {
 	return ns, nil
 }
 
-func (c *conn) ListFolders(_ context.Context, opts ListOptions) ([]Folder, error) {
+func (c *conn) ListFolders(ctx context.Context, opts ListOptions) ([]Folder, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("listing folders: %w", err)
+	}
 	caps := c.Caps()
 
 	listOpts := listOptions(caps, opts)
+	stop, cause := c.guard(ctx)
 	entries, err := c.c.List("", "*", listOpts).Collect()
+	stop()
+	if err != nil {
+		if gerr := cause(); gerr != nil {
+			return nil, fmt.Errorf("listing folders: %w", gerr)
+		}
+	}
 	if err != nil && listOpts != nil && isProtocolRejection(err) {
 		// The server advertised LIST-EXTENDED but rejected the return options
 		// anyway. Retry with the plain RFC 3501 form rather than failing: the
@@ -386,7 +458,14 @@ func (c *conn) ListFolders(_ context.Context, opts ListOptions) ([]Folder, error
 		slog.Warn("server rejected extended LIST, retrying without return options",
 			"error", err, "server_advertised_list_extended", caps.ListExtended)
 		listOpts = nil
+		stop, cause = c.guard(ctx)
 		entries, err = c.c.List("", "*", nil).Collect()
+		stop()
+		if err != nil {
+			if gerr := cause(); gerr != nil {
+				err = gerr
+			}
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("listing folders: %w", err)
@@ -400,8 +479,16 @@ func (c *conn) ListFolders(_ context.Context, opts ListOptions) ([]Folder, error
 	for _, e := range entries {
 		f := newFolder(e)
 		if opts.WithStatus && !inlineStatus && f.Selectable {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("querying status of %q: %w", e.Mailbox, err)
+			}
+			stop, cause := c.guard(ctx)
 			st, err := c.c.Status(e.Mailbox, statusOptions(caps)).Wait()
+			stop()
 			if err != nil {
+				if gerr := cause(); gerr != nil {
+					err = gerr
+				}
 				return nil, fmt.Errorf("querying status of %q: %w", e.Mailbox, err)
 			}
 			if st == nil {
@@ -497,8 +584,17 @@ func applyStatus(f *Folder, st *imap.StatusData) {
 	f.HighestModSeq = st.HighestModSeq
 }
 
-func (c *conn) Logout(_ context.Context) error {
-	if err := c.c.Logout().Wait(); err != nil {
+func (c *conn) Logout(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("logging out: %w", err)
+	}
+	stop, cause := c.guard(ctx)
+	err := c.c.Logout().Wait()
+	stop()
+	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
 		return fmt.Errorf("logging out: %w", err)
 	}
 	return nil

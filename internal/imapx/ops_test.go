@@ -1,6 +1,7 @@
 package imapx_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -731,5 +732,118 @@ func TestDeleteMessagesOfNothingTouchesNothing(t *testing.T) {
 	}
 	if len(left) != 2 {
 		t.Errorf("deleting nothing left %d of 2 messages", len(left))
+	}
+}
+
+// startStallingServer accepts LOGIN and then stops replying to all subsequent
+// commands until the client disconnects or the test ends.
+func startStallingServer(t *testing.T) config.Address {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening: %v", err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+	})
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_, _ = io.WriteString(c, "* OK [CAPABILITY IMAP4rev1] ready\r\n")
+				r := bufio.NewReader(c)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					fields := strings.Fields(line)
+					if len(fields) >= 2 && strings.EqualFold(fields[1], "LOGIN") {
+						_, _ = fmt.Fprintf(c, "%s OK [CAPABILITY IMAP4rev1] logged in\r\n", fields[0])
+						continue
+					}
+					// Stall forever on any post-login command until closed.
+					<-done
+					return
+				}
+			}(c)
+		}
+	}()
+
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+	return config.Address{
+		Host: "127.0.0.1",
+		Port: tcpAddr.Port,
+		User: testUser,
+		TLS:  config.TLSNone,
+	}
+}
+
+func TestCommandTimeoutUnblocksStalledCommand(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	addr := startStallingServer(t)
+	conn, err := imapx.Dial(context.Background(), imapx.DialOptions{
+		Addr:           addr,
+		Credential:     imapx.StaticPassword(testPassword),
+		CommandTimeout: 80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Dial() error = %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// Act
+	start := time.Now()
+	_, err = conn.Select(context.Background(), "INBOX", imapx.SelectOptions{})
+	elapsed := time.Since(start)
+
+	// Assert
+	if !errors.Is(err, imapx.ErrConnectionBroken) {
+		t.Fatalf("Select() error = %v, want wrapping ErrConnectionBroken", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("Select() took %s to time out, want ~80ms", elapsed)
+	}
+}
+
+func TestContextCancelUnblocksStalledCommand(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	addr := startStallingServer(t)
+	conn, err := imapx.Dial(context.Background(), imapx.DialOptions{
+		Addr:           addr,
+		Credential:     imapx.StaticPassword(testPassword),
+		CommandTimeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Dial() error = %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+
+	// Act
+	start := time.Now()
+	_, err = conn.Select(ctx, "INBOX", imapx.SelectOptions{})
+	elapsed := time.Since(start)
+
+	// Assert
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Select() error = %v, want wrapping context.DeadlineExceeded", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("Select() took %s to cancel, want ~80ms", elapsed)
 	}
 }
