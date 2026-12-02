@@ -272,7 +272,7 @@ func messageOptions() []*option {
 		tr("resyncflags!", "--resyncflags"),
 		tr("subscribe!", "--subscribe"),
 
-		ig("dry1!", "this tool never writes to the source").offIgnores(alreadyTheCase),
+		ig("dry1!", "without --delete1, this tool never writes to the source").offIgnores(alreadyTheCase),
 		ig("syncinternaldates!", "this tool always gives the copy the source's INTERNALDATE").
 			offRefuses("this tool cannot be asked to stamp copies with the time they arrived instead"),
 		ig("useuid!", stateInsteadOf).offRefuses(stateInsteadOf),

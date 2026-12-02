@@ -862,3 +862,75 @@ func TestDelete1AndDelete2CannotBeCombined(t *testing.T) {
 		t.Errorf("source holds %d messages, want 2 untouched", got)
 	}
 }
+
+func TestDelete1ReverifiesDestinationBeforeExpungingSource(t *testing.T) {
+	t.Parallel()
+
+	for _, noVerify := range []bool{false, true} {
+		name := "default-verify"
+		if noVerify {
+			name = "no-verify-dest"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: copy 1 message, delete its destination copy, and add an
+			// unrelated destination message so destination count still equals 1.
+			h := newDeleteHarness(t)
+			subject := fill(t, h.src, "INBOX", 1)[0]
+			if _, err := syncFlaky(t, h, 1, 1, syncer.Options{}, nil, nil); err != nil {
+				t.Fatalf("first run: %v", err)
+			}
+			removeFrom(t, h.dst, "INBOX", uidsIn(t, h.dst, "INBOX")[0])
+			h.dst.stuff(t, "INBOX", testMessage("unrelated", "unrelated@example.test"))
+
+			// Act: run with Delete1; missing destination copy must be detected
+			// and re-copied rather than expunging the only copy on the source.
+			rep, err := syncFlaky(t, h, 1, 1, syncer.Options{Delete1: true, NoVerifyDest: noVerify}, nil, nil)
+
+			// Assert
+			if err != nil {
+				t.Fatalf("delete1 run: %v", err)
+			}
+			fr := folderReport(t, rep, "INBOX")
+			if fr.Missing != 1 || fr.Copied != 1 || fr.DeletedSource != 1 {
+				t.Errorf("missing=%d copied=%d deletedSource=%d, want 1, 1, 1", fr.Missing, fr.Copied, fr.DeletedSource)
+			}
+			dst := subjectsIn(t, h.dst, "INBOX")
+			if !dst[subject] {
+				t.Errorf("destination lost %q; holds %v", subject, dst)
+			}
+		})
+	}
+}
+
+func TestDelete1RespectsFilterOnPreviouslyCopiedMessages(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: copy 1 message without Delete1, then rerun with Delete1 and a
+	// filter that excludes that message.
+	h := newDeleteHarness(t)
+	subject := fill(t, h.src, "INBOX", 1)[0]
+	if _, err := syncFlaky(t, h, 1, 1, syncer.Options{}, nil, nil); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+
+	// Act
+	rep, err := syncFlaky(t, h, 1, 1, syncer.Options{
+		Delete1: true,
+		Filter:  selection.Filter{MaxSize: 1},
+	}, nil, nil)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("filtered delete1 run: %v", err)
+	}
+	fr := folderReport(t, rep, "INBOX")
+	if fr.DeletedSource != 0 {
+		t.Errorf("deletedSource=%d, want 0", fr.DeletedSource)
+	}
+	src := subjectsIn(t, h.src, "INBOX")
+	if !src[subject] {
+		t.Errorf("filtered message %q was deleted from source; holds %v", subject, src)
+	}
+}

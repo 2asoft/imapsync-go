@@ -225,6 +225,29 @@ func TestDelete1Translates(t *testing.T) {
 	}
 }
 
+func TestDry1WithDelete1IsRefused(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	argv := []string{
+		"--host1", "a.example.test", "--user1", "u", "--password1", "p", "--ssl1",
+		"--host2", "b.example.test", "--user2", "u", "--password2", "p", "--ssl2",
+		"--dry1", "--delete1",
+	}
+
+	// Act
+	_, err := Translate(argv)
+
+	// Assert
+	var refused *RefusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("Translate() error = %v, want *RefusedError", err)
+	}
+	if !strings.Contains(err.Error(), "--dry1") {
+		t.Errorf("refusal does not mention --dry1:\n%s", err)
+	}
+}
+
 // TestARefusalSaysWhatToDoInstead.
 //
 // A refusal that only says no leaves somebody stuck. Every one of these has a

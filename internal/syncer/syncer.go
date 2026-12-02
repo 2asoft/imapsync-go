@@ -1788,7 +1788,7 @@ func (s *Syncer) reconcile(ctx context.Context, src, dst imapx.Conn, pair folder
 // modification sequence has not moved and nothing here looks at the source.
 // That is a real gap rather than an oversight, and --full is its answer.
 func (s *Syncer) verifyClaims(ctx context.Context, dst imapx.Conn, pair folder.Pair, folderID int64, srcBox, dstBox imapx.Mailbox) (int, error) {
-	if s.opts.NoVerifyDest {
+	if s.opts.NoVerifyDest && !s.opts.Delete1 {
 		return 0, nil
 	}
 
@@ -1799,7 +1799,7 @@ func (s *Syncer) verifyClaims(ctx context.Context, dst imapx.Conn, pair folder.P
 	if claimed == 0 {
 		return 0, nil
 	}
-	if !s.opts.Full && claimed <= int(dstBox.NumMessages) {
+	if !s.opts.Full && !s.opts.Delete1 && claimed <= int(dstBox.NumMessages) {
 		return 0, nil
 	}
 
@@ -2541,6 +2541,23 @@ func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *pr
 		return fmt.Errorf("source mailbox %q is read-only and cannot be deleted from", pair.Source)
 	}
 
+	// Apply the current run's selection filters so previously copied messages
+	// outside --source-search or --max-size/--min-size/--max-age/--min-age are
+	// not deleted from the source.
+	if !s.opts.SourceSearch.IsZero() {
+		if uids, err = s.searchedInto(ctx, src, uids, func(int) {}); err != nil {
+			return err
+		}
+	}
+	if s.filter.Active() && len(uids) > 0 {
+		if uids, err = s.filterSourceUIDs(ctx, src, uids); err != nil {
+			return err
+		}
+	}
+	if len(uids) == 0 {
+		return nil
+	}
+
 	for chunk := range slices.Chunk(uids, deleteBatch) {
 		if err = src.DeleteMessages(ctx, chunk); err != nil {
 			return fmt.Errorf("deleting %d messages from source %q: %w", len(chunk), pair.Source, err)
@@ -2557,6 +2574,28 @@ func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *pr
 	s.log.Info("deleted copied messages from source",
 		"source", pair.Source, "messages", len(uids))
 	return nil
+}
+
+// filterSourceUIDs returns the subset of uids that satisfy s.filter.
+func (s *Syncer) filterSourceUIDs(ctx context.Context, src imapx.SyncOps, uids []uint32) ([]uint32, error) {
+	var fields []string
+	if s.filter.NeedsSentDate() {
+		fields = []string{"Date"}
+	}
+	var kept []uint32
+	for chunk := range slices.Chunk(uids, metaBatch) {
+		metas, err := src.FetchMeta(ctx, chunk, fields)
+		if err != nil {
+			return nil, fmt.Errorf("fetching source metadata for deletion filter: %w", err)
+		}
+		for _, m := range metas {
+			if s.filter.Wants(m.Size, ident.SentDate(m.Header), m.InternalDate, s.started) {
+				kept = append(kept, m.UID)
+			}
+		}
+	}
+	slices.Sort(kept)
+	return kept, nil
 }
 
 // deleteVanished removes destination messages the source no longer accounts
@@ -3079,6 +3118,7 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 	}
 
 	todo := make([]uint32, 0, len(uids))
+	var already []uint32
 	for _, uid := range uids {
 		switch known[uid] {
 		case state.StateDone:
@@ -3092,6 +3132,9 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 				continue
 			}
 			fr.AlreadyDone++
+			if s.opts.Delete1 {
+				already = append(already, uid)
+			}
 		case state.StateGone:
 			fr.Vanished++
 		default:
@@ -3108,7 +3151,17 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 		return fr, err
 	}
 	if s.opts.Delete1 {
-		fr.DeletedSource = fr.AlreadyDone + fr.Copied
+		if !s.opts.SourceSearch.IsZero() && len(already) > 0 {
+			if already, err = s.searchedInto(ctx, src, already, func(int) {}); err != nil {
+				return fr, err
+			}
+		}
+		if s.filter.Active() && len(already) > 0 {
+			if already, err = s.filterSourceUIDs(ctx, src, already); err != nil {
+				return fr, err
+			}
+		}
+		fr.DeletedSource = len(already) + fr.Copied
 	}
 
 	if s.opts.Delete2 {
@@ -3169,7 +3222,7 @@ func (s *Syncer) dryRunDuplicates(ctx context.Context, pair folder.Pair, folderI
 // because a dry run that brings a destination folder into being is the bug
 // v0.1.1 fixed and this is the code path that would repeat it.
 func (s *Syncer) dryRunVerify(ctx context.Context, pair folder.Pair, folderID int64, srcBox imapx.Mailbox) (_ map[uint32]struct{}, err error) {
-	if s.opts.NoVerifyDest {
+	if s.opts.NoVerifyDest && !s.opts.Delete1 {
 		return nil, nil
 	}
 
@@ -3188,7 +3241,7 @@ func (s *Syncer) dryRunVerify(ctx context.Context, pair folder.Pair, folderID in
 	if err != nil {
 		return nil, fmt.Errorf("counting claimed destination messages: %w", err)
 	}
-	if claimed == 0 || (!s.opts.Full && claimed <= int(dstBox.NumMessages)) {
+	if claimed == 0 || (!s.opts.Full && !s.opts.Delete1 && claimed <= int(dstBox.NumMessages)) {
 		return nil, nil
 	}
 
@@ -3432,11 +3485,14 @@ func copyableFlags(flags []string) []string {
 // copyableFlagsFor drops \Recent and any flag the destination mailbox's
 // PERMANENTFLAGS does not accept.
 //
-// When permanent is empty (server omitted PERMANENTFLAGS) or contains \*,
-// every non-\Recent flag is kept. Otherwise only flags listed in permanent
-// (matched case-insensitively per RFC 3501) survive.
+// A nil permanent slice means the server omitted PERMANENTFLAGS (or the backend
+// does not report it), so every non-\Recent flag is kept. A non-nil empty slice
+// represents an explicit PERMANENTFLAGS (), allowing no flags. When \* is
+// present, every non-\Recent flag is kept (servers such as go-imap's
+// imapmemserver advertise only currently-used flags plus \*). Otherwise only
+// flags listed in permanent (matched case-insensitively per RFC 3501) survive.
 func copyableFlagsFor(flags, permanent []string) []string {
-	wildcard := len(permanent) == 0
+	wildcard := permanent == nil
 	if !wildcard {
 		for _, p := range permanent {
 			if p == `\*` {

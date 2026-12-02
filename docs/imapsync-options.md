@@ -111,7 +111,7 @@ happens here.
 | `--create_folder_old` | on/off | folders are created the modern way<br>`--nocreate_folder_old`: ignored, this is already what happens |
 | `--debugssl` | integer | TLS negotiation is not traced separately |
 | `--dockercontext` | on/off | this is imapsync's own packaging<br>`--nodockercontext`: ignored, this is already what happens |
-| `--dry1` | on/off | this tool never writes to the source<br>`--nodry1`: ignored, this is already what happens |
+| `--dry1` | on/off | without --delete1, this tool never writes to the source<br>`--nodry1`: ignored, this is already what happens |
 | `--emailreport1` | on/off | this tool does not send mail<br>`--noemailreport1`: ignored, this is already what happens |
 | `--emailreport2` | on/off | this tool does not send mail<br>`--noemailreport2`: ignored, this is already what happens |
 | `--emailreportfrom` | string | this tool does not send mail; redirect its output instead |

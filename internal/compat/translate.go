@@ -92,7 +92,14 @@ func Translate(argv []string) (*Plan, error) {
 		plan: &Plan{Env: map[string]string{}},
 	}
 
+	var dry1On, delete1On bool
 	for _, g := range givens {
+		switch g.opt.name() {
+		case "dry1":
+			dry1On = g.on
+		case "delete1":
+			delete1On = g.on
+		}
 		out := g.opt.answer(g.on)
 		switch out.how {
 		case refuse:
@@ -106,6 +113,12 @@ func Translate(argv []string) (*Plan, error) {
 				t.refusals = append(t.refusals, Note{Option: spell(g), Why: err.Error()})
 			}
 		}
+	}
+	if dry1On && delete1On {
+		t.refusals = append(t.refusals, Note{
+			Option: "--dry1",
+			Why:    "cannot be combined with --delete1: source-only dry mode is not implemented; use --dry to preview without deleting from the source",
+		})
 	}
 
 	srcArgs, err := t.side(&t.src, "source")

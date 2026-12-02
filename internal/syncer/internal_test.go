@@ -53,10 +53,16 @@ func TestCopyableFlagsForPermanentFlags(t *testing.T) {
 			want:      []string{"\\Seen", "$Custom"},
 		},
 		{
-			name:      "wildcard allows custom keywords",
-			in:        []string{"\\Seen", "$Forwarded", "\\Recent"},
-			permanent: []string{"\\Seen", "\\Flagged", "\\*"},
-			want:      []string{"\\Seen", "$Forwarded"},
+			name:      "wildcard allows custom keywords and system flags",
+			in:        []string{"\\Seen", "\\Flagged", "$Forwarded", "\\Recent"},
+			permanent: []string{"\\Seen", "\\*"},
+			want:      []string{"\\Seen", "\\Flagged", "$Forwarded"},
+		},
+		{
+			name:      "explicit empty permanent flags drops all flags",
+			in:        []string{"\\Seen", "\\Deleted", "$Forwarded"},
+			permanent: []string{},
+			want:      []string{},
 		},
 		{
 			name:      "without wildcard drops unsupported keywords",

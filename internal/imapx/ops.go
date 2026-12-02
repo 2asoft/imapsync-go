@@ -133,7 +133,7 @@ func (c *conn) Select(ctx context.Context, mailbox string, opts SelectOptions) (
 	}
 
 	var permanentFlags []string
-	if len(data.PermanentFlags) > 0 {
+	if data.PermanentFlags != nil {
 		permanentFlags = make([]string, 0, len(data.PermanentFlags))
 		for _, f := range data.PermanentFlags {
 			permanentFlags = append(permanentFlags, string(f))
