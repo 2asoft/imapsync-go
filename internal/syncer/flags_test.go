@@ -461,3 +461,34 @@ func TestFlagsAreRememberedOnceStored(t *testing.T) {
 		t.Errorf("the third run reported %d messages reflagged, want 0", fr.Reflagged)
 	}
 }
+
+func TestAdoptedMessageFlagsAreResynchronised(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: same message on both sides, but source has \Seen and \Flagged
+	// while destination has no flags and state DB is empty (forcing adoption).
+	h := newHarness(t, rev1Caps())
+	body := testMessage("Adopted Flag Subject", "adopted-flags@example.test")
+	h.src.stuff(t, "INBOX", body)
+	h.dst.stuff(t, "INBOX", body)
+	setFlags(t, h.src, "INBOX", "Adopted Flag Subject", "\\Seen", "\\Flagged")
+
+	// Act
+	rep, err := syncFlaky(t, h, 1, 1, syncer.Options{}, nil, nil)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+
+	// Assert
+	fr := folderReport(t, rep, "INBOX")
+	if fr.Adopted != 1 || fr.Copied != 0 {
+		t.Fatalf("adopted=%d copied=%d, want 1 and 0", fr.Adopted, fr.Copied)
+	}
+	if fr.Reflagged != 1 {
+		t.Errorf("reflagged=%d, want 1", fr.Reflagged)
+	}
+	want := []string{"\\Flagged", "\\Seen"}
+	if got := flagsOf(t, h.dst, "INBOX", "Adopted Flag Subject"); !slices.Equal(got, want) {
+		t.Errorf("destination flags = %v, want %v", got, want)
+	}
+}

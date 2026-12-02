@@ -41,7 +41,7 @@ func TestTheAdoptionIndexHandsEachMessageOutOnce(t *testing.T) {
 		digest := fmt.Sprintf("digest-%04d", d)
 		for range copies {
 			next++
-			lv.index[digest] = append(lv.index[digest], next)
+			lv.index[digest] = append(lv.index[digest], adoptedEntry{uid: next})
 			wants = append(wants, ident.Identity{Digest: digest})
 		}
 	}
@@ -60,8 +60,8 @@ func TestTheAdoptionIndexHandsEachMessageOutOnce(t *testing.T) {
 			<-start
 			// Every worker tries for every message. Only one can win each.
 			for _, id := range wants {
-				if uid, ok := lv.adopt(id); ok {
-					claimed[w] = append(claimed[w], uid)
+				if entry, ok := lv.adopt(id); ok {
+					claimed[w] = append(claimed[w], entry.uid)
 				}
 			}
 		}()
@@ -92,8 +92,8 @@ func TestTheAdoptionIndexHandsEachMessageOutOnce(t *testing.T) {
 
 	// Nothing is left over, and nothing can be claimed twice.
 	for _, id := range wants {
-		if uid, ok := lv.adopt(id); ok {
-			t.Fatalf("index still held UID %d for %q after every copy was claimed", uid, id.Digest)
+		if entry, ok := lv.adopt(id); ok {
+			t.Fatalf("index still held UID %d for %q after every copy was claimed", entry.uid, id.Digest)
 		}
 	}
 }

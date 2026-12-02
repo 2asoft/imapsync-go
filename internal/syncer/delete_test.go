@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/hilli/imapsync-go/internal/imapx"
+	"github.com/hilli/imapsync-go/internal/selection"
 	"github.com/hilli/imapsync-go/internal/syncer"
 )
 
@@ -723,5 +724,141 @@ func TestTheShareIsOfTheWholeDestination(t *testing.T) {
 	fr := folderReport(t, rep, "INBOX")
 	if fr.Deleted != 20 || fr.Refused != 0 {
 		t.Errorf("deleted %d and refused %d, want 20 and 0: the share was measured against the wrong population", fr.Deleted, fr.Refused)
+	}
+}
+
+func TestDelete1CopiesAndExpungesSource(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newDeleteHarness(t)
+	fill(t, h.src, "INBOX", 5)
+
+	// Act
+	rep, err := syncFlaky(t, h, 1, 1, syncer.Options{Delete1: true}, nil, nil)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("sync with Delete1: %v", err)
+	}
+	fr := folderReport(t, rep, "INBOX")
+	if fr.Copied != 5 || fr.DeletedSource != 5 {
+		t.Errorf("copied=%d deletedSource=%d, want 5 and 5", fr.Copied, fr.DeletedSource)
+	}
+	if got := len(uidsIn(t, h.src, "INBOX")); got != 0 {
+		t.Errorf("source still holds %d messages, want 0", got)
+	}
+	if got := len(uidsIn(t, h.dst, "INBOX")); got != 5 {
+		t.Errorf("destination holds %d messages, want 5", got)
+	}
+}
+
+func TestDelete1TwoPassExpungesPreviouslyCopiedSourceMessages(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: copy first without Delete1 (with CONDSTORE modseq unchanged).
+	h := newDeleteHarness(t)
+	fill(t, h.src, "INBOX", 4)
+	seq := &atomic.Uint64{}
+	seq.Store(100)
+	uids := &atomic.Int32{}
+
+	if _, err := syncFlaky(t, h, 1, 1, syncer.Options{}, modseq(seq, uids), nil); err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	if got := len(uidsIn(t, h.src, "INBOX")); got != 4 {
+		t.Fatalf("first pass without Delete1 left %d on source, want 4", got)
+	}
+
+	// Act: second pass with Delete1 on unchanged modseq must still expunge source.
+	rep, err := syncFlaky(t, h, 1, 1, syncer.Options{Delete1: true}, modseq(seq, uids), nil)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("second pass with Delete1: %v", err)
+	}
+	fr := folderReport(t, rep, "INBOX")
+	if fr.Copied != 0 || fr.AlreadyDone != 4 || fr.DeletedSource != 4 {
+		t.Errorf("copied=%d already=%d deletedSource=%d, want 0, 4, 4", fr.Copied, fr.AlreadyDone, fr.DeletedSource)
+	}
+	if got := len(uidsIn(t, h.src, "INBOX")); got != 0 {
+		t.Errorf("source still holds %d messages, want 0", got)
+	}
+	if got := len(uidsIn(t, h.dst, "INBOX")); got != 4 {
+		t.Errorf("destination holds %d messages, want 4", got)
+	}
+}
+
+func TestDelete1PreservesFilteredSourceMessages(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: one small message (copied) and one large message (filtered out).
+	h := newDeleteHarness(t)
+	small := testMessage("small-one", "small@example.test")
+	large := []byte("From: a@example.test\r\nTo: b@example.test\r\nSubject: large-one\r\nMessage-ID: <large@example.test>\r\nDate: Mon, 27 Aug 2026 12:00:00 +0000\r\n\r\n" + strings.Repeat("x", 2048) + "\r\n")
+	h.src.stuff(t, "INBOX", small, large)
+
+	// Act
+	opts := syncer.Options{
+		Delete1: true,
+		Filter:  selection.Filter{MaxSize: 1024},
+	}
+	rep, err := syncFlaky(t, h, 1, 1, opts, nil, nil)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("sync with Delete1 + Filter: %v", err)
+	}
+	fr := folderReport(t, rep, "INBOX")
+	if fr.Copied != 1 || fr.Filtered != 1 || fr.DeletedSource != 1 {
+		t.Errorf("copied=%d filtered=%d deletedSource=%d, want 1, 1, 1", fr.Copied, fr.Filtered, fr.DeletedSource)
+	}
+	if got := len(uidsIn(t, h.src, "INBOX")); got != 1 {
+		t.Errorf("source holds %d messages, want 1 (the filtered large message)", got)
+	}
+	if got := len(uidsIn(t, h.dst, "INBOX")); got != 1 {
+		t.Errorf("destination holds %d messages, want 1 (the copied small message)", got)
+	}
+}
+
+func TestDelete1DryRunLeavesSourceUntouched(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newDeleteHarness(t)
+	fill(t, h.src, "INBOX", 3)
+
+	// Act
+	rep, err := syncFlaky(t, h, 1, 1, syncer.Options{Delete1: true, DryRun: true}, nil, nil)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("dry run with Delete1: %v", err)
+	}
+	fr := folderReport(t, rep, "INBOX")
+	if fr.DeletedSource != 3 {
+		t.Errorf("dry run deletedSource=%d, want 3", fr.DeletedSource)
+	}
+	if got := len(uidsIn(t, h.src, "INBOX")); got != 3 {
+		t.Errorf("dry run modified source: holds %d, want 3", got)
+	}
+}
+
+func TestDelete1AndDelete2CannotBeCombined(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newDeleteHarness(t)
+	fill(t, h.src, "INBOX", 2)
+
+	// Act
+	_, err := syncFlaky(t, h, 1, 1, syncer.Options{Delete1: true, Delete2: true}, nil, nil)
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when both Delete1 and Delete2 are set, got nil")
+	}
+	if got := len(uidsIn(t, h.src, "INBOX")); got != 2 {
+		t.Errorf("source holds %d messages, want 2 untouched", got)
 	}
 }

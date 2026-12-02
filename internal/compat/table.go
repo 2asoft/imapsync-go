@@ -365,8 +365,9 @@ func deletionOptions() []*option {
 		ig("uidexpunge2!", "--delete2 always expunges by UID, so that a message the owner marked deleted by hand survives").
 			offRefuses("plain EXPUNGE would purge messages the owner marked deleted by hand, so this tool will not do it"),
 
-		no("delete1!", "this tool opens the source read-only and will not delete from it"),
-		no("expunge1|expunge!", "this tool opens the source read-only and will not expunge it"),
+		tr("delete1!", "--delete1"),
+		ig("expunge1|expunge!", "--delete1 expunges by UID as part of deleting").
+			offRefuses("this tool cannot mark messages deleted and leave them; --delete1 expunges what it deletes"),
 		tr("delete2duplicates!", "--delete2duplicates"),
 		no("delete1emptyfolders", "this tool never deletes folders"),
 		no("delete2folders!", "this tool never deletes folders"),

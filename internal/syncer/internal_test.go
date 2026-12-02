@@ -37,37 +37,85 @@ func TestCopyableFlagsDropsRecent(t *testing.T) {
 	}
 }
 
+func TestCopyableFlagsForPermanentFlags(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		in        []string
+		permanent []string
+		want      []string
+	}{
+		{
+			name:      "empty permanent flags keeps all non-Recent",
+			in:        []string{"\\Seen", "$Custom", "\\Recent"},
+			permanent: nil,
+			want:      []string{"\\Seen", "$Custom"},
+		},
+		{
+			name:      "wildcard allows custom keywords",
+			in:        []string{"\\Seen", "$Forwarded", "\\Recent"},
+			permanent: []string{"\\Seen", "\\Flagged", "\\*"},
+			want:      []string{"\\Seen", "$Forwarded"},
+		},
+		{
+			name:      "without wildcard drops unsupported keywords",
+			in:        []string{"\\Seen", "$Forwarded", "\\Flagged", "$Junk"},
+			permanent: []string{"\\Seen", "\\Answered", "\\Flagged", "\\Deleted", "\\Draft"},
+			want:      []string{"\\Seen", "\\Flagged"},
+		},
+		{
+			name:      "case-insensitive match against permanent flags",
+			in:        []string{"\\seen", "$forwarded"},
+			permanent: []string{"\\Seen", "$Forwarded"},
+			want:      []string{"\\seen", "$forwarded"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act
+			got := copyableFlagsFor(tc.in, tc.permanent)
+
+			// Assert
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("copyableFlagsFor(%v, %v) = %v, want %v", tc.in, tc.permanent, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestTakeConsumesOneMatch is the multiplicity rule at unit level: two identical
 // destination messages can satisfy two source messages, and no more.
 func TestTakeConsumesOneMatch(t *testing.T) {
 	t.Parallel()
 
-	index := adoption{"abc": {7, 9}}
+	index := adoption{"abc": {{uid: 7}, {uid: 9}}}
 	id := identityOf("abc")
 
-	if uid, ok := index.take(id); !ok || uid != 7 {
-		t.Errorf("first take = %d, %v; want 7, true", uid, ok)
+	if got, ok := index.take(id); !ok || got.uid != 7 {
+		t.Errorf("first take = %+v, %v; want uid 7, true", got, ok)
 	}
-	if uid, ok := index.take(id); !ok || uid != 9 {
-		t.Errorf("second take = %d, %v; want 9, true", uid, ok)
+	if got, ok := index.take(id); !ok || got.uid != 9 {
+		t.Errorf("second take = %+v, %v; want uid 9, true", got, ok)
 	}
-	if uid, ok := index.take(id); ok {
-		t.Errorf("third take = %d, %v; want nothing left", uid, ok)
+	if got, ok := index.take(id); ok {
+		t.Errorf("third take = %+v, %v; want nothing left", got, ok)
 	}
 }
 
 func TestTakeRefusesUnknownIdentities(t *testing.T) {
 	t.Parallel()
 
-	index := adoption{"abc": {7}}
-	if uid, ok := index.take(identityOf("zzz")); ok {
-		t.Errorf("take(unknown) = %d, %v; want no match", uid, ok)
+	index := adoption{"abc": {{uid: 7}}}
+	if got, ok := index.take(identityOf("zzz")); ok {
+		t.Errorf("take(unknown) = %+v, %v; want no match", got, ok)
 	}
 
 	// And a nil index, which is what an empty destination produces.
 	var empty adoption
-	if uid, ok := empty.take(identityOf("abc")); ok {
-		t.Errorf("take on an unbuilt index = %d, %v; want no match", uid, ok)
+	if got, ok := empty.take(identityOf("abc")); ok {
+		t.Errorf("take on an unbuilt index = %+v, %v; want no match", got, ok)
 	}
 }
 

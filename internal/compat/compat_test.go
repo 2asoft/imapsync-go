@@ -2,6 +2,7 @@ package compat
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -185,7 +186,7 @@ func TestEveryRefusalIsReportedAtOnce(t *testing.T) {
 	_, err := Translate([]string{
 		"--host1", "a.example.test", "--user1", "u", "--password1", "p", "--ssl1",
 		"--host2", "b.example.test", "--user2", "u", "--password2", "p", "--ssl2",
-		"--truncmess", "1000", "--regextrans2", "s/a/b/", "--delete1", "--synclabels",
+		"--truncmess", "1000", "--regextrans2", "s/a/b/", "--delete2folders", "--synclabels",
 	})
 
 	var refused *RefusedError
@@ -195,10 +196,32 @@ func TestEveryRefusalIsReportedAtOnce(t *testing.T) {
 	if len(refused.Refusals) != 4 {
 		t.Fatalf("reported %d refusals, want 4: %v", len(refused.Refusals), refused.Refusals)
 	}
-	for _, want := range []string{"--truncmess", "--regextrans2", "--delete1", "--synclabels"} {
+	for _, want := range []string{"--truncmess", "--regextrans2", "--delete2folders", "--synclabels"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not mention %s:\n%s", want, err)
 		}
+	}
+}
+
+func TestDelete1Translates(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	argv := []string{
+		"--host1", "a.example.test", "--user1", "u", "--password1", "p", "--ssl1",
+		"--host2", "b.example.test", "--user2", "u", "--password2", "p", "--ssl2",
+		"--delete1", "--expunge1",
+	}
+
+	// Act
+	plan, err := Translate(argv)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Translate() error = %v", err)
+	}
+	if !slices.Contains(plan.Args, "--delete1") {
+		t.Errorf("Args = %v, want --delete1", plan.Args)
 	}
 }
 

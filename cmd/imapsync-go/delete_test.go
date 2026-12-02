@@ -178,3 +178,40 @@ func countOn(t *testing.T, user *imapmemserver.User, mailbox string) uint32 {
 	}
 	return *status.NumMessages
 }
+
+func TestDelete1FromTheCommandLine(t *testing.T) {
+	// Arrange
+	srcAddr, srcUser, _ := startCountedAccount(t)
+	dstAddr, dstUser, _ := startCountedAccount(t)
+	for i := range 4 {
+		body := cliMessage(fmt.Sprintf("delete1-%03d", i), fmt.Sprintf("d1-%d@example.test", i))
+		if _, err := srcUser.Append("INBOX", bytes.NewReader(body), &imap.AppendOptions{}); err != nil {
+			t.Fatalf("seeding: %v", err)
+		}
+	}
+	t.Setenv("TEST_IMAP_PASSWORD", cliPassword)
+	statePath := filepath.Join(t.TempDir(), "state.db")
+
+	// Act
+	out := runCLI(t, []string{
+		"sync",
+		"--source-url", "imap+insecure://" + cliUser + "@" + srcAddr,
+		"--source-password-env", "TEST_IMAP_PASSWORD",
+		"--dest-url", "imap+insecure://" + cliUser + "@" + dstAddr,
+		"--dest-password-env", "TEST_IMAP_PASSWORD",
+		"--state", statePath,
+		"--delete1",
+		"--log-level", "error",
+	})
+
+	// Assert
+	if got := countOn(t, srcUser, "INBOX"); got != 0 {
+		t.Errorf("source holds %d messages, want 0:\n%s", got, out)
+	}
+	if got := countOn(t, dstUser, "INBOX"); got != 4 {
+		t.Errorf("destination holds %d messages, want 4:\n%s", got, out)
+	}
+	if !strings.Contains(out, "DELETED1") || !strings.Contains(out, "4 deleted from source") {
+		t.Errorf("report missing source deletion summary:\n%s", out)
+	}
+}

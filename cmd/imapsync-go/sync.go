@@ -82,10 +82,11 @@ type syncFlags struct {
 	sourceSearch string
 	destSearch   string
 
-	dialTimeout time.Duration
-	insecureSrc bool
-	insecureDst bool
-	trace       bool
+	dialTimeout    time.Duration
+	commandTimeout time.Duration
+	insecureSrc    bool
+	insecureDst    bool
+	trace          bool
 
 	srcConns    int
 	dstConns    int
@@ -101,7 +102,9 @@ type syncFlags struct {
 	srcConnsSet    bool
 	dstConnsSet    bool
 	memoryLimitSet bool
+	delete1Set     bool
 	delete2Set     bool
+	automapSet     bool
 
 	maxBytesPerSecondSet    bool
 	maxMessagesPerSecondSet bool
@@ -116,6 +119,7 @@ type syncFlags struct {
 	delete2DuplicatesSet bool
 	subscribe            bool
 
+	delete1       bool
 	delete2       bool
 	deleteCeiling float64
 	force         bool
@@ -154,8 +158,10 @@ watch for authentication failures.`,
 			f.memoryLimitSet = cmd.Flags().Changed("memory-limit")
 			f.maxBytesPerSecondSet = cmd.Flags().Changed("max-bytes-per-second")
 			f.maxMessagesPerSecondSet = cmd.Flags().Changed("max-messages-per-second")
+			f.delete1Set = cmd.Flags().Changed("delete1")
 			f.delete2Set = cmd.Flags().Changed("delete2")
 			f.delete2DuplicatesSet = cmd.Flags().Changed("delete2duplicates")
+			f.automapSet = cmd.Flags().Changed("automap")
 			return runSync(cmd.Context(), cmd.OutOrStdout(), f)
 		},
 	}
@@ -223,12 +229,14 @@ watch for authentication failures.`,
 	cmd.Flags().BoolVar(&f.syncDuplicates, "sync-duplicates", false, "copy a folder's repeated messages once each instead of once in total")
 	cmd.Flags().BoolVar(&f.delete2Duplicates, "delete2duplicates", false, "remove messages the destination holds more than once, keeping one (implied by --delete2; give --delete2duplicates=false to decline)")
 	cmd.Flags().BoolVar(&f.subscribe, "subscribe", true, "subscribe to destination folders as they are created, so clients show them")
+	cmd.Flags().BoolVar(&f.delete1, "delete1", false, "delete source messages after they are confirmed present on the destination (requires UIDPLUS on the source)")
 	cmd.Flags().BoolVar(&f.delete2, "delete2", false, "delete destination messages whose source counterpart is gone")
 	cmd.Flags().Float64Var(&f.deleteCeiling, "delete2-ceiling", 0.10, "refuse to delete more than this fraction of a folder's copied messages in one run")
 	cmd.Flags().BoolVar(&f.force, "force", false, "carry out deletions the ceiling would otherwise refuse")
 	cmd.Flags().DurationVar(&f.progressEvery, "progress-interval", 30*time.Second, "how often to report what the sync has done so far; 0 to keep quiet")
 
 	cmd.Flags().DurationVar(&f.dialTimeout, "dial-timeout", 30*time.Second, "connection establishment timeout")
+	cmd.Flags().DurationVar(&f.commandTimeout, "command-timeout", imapx.DefaultCommandTimeout, "maximum duration for a single IMAP command before closing and retrying the connection")
 	cmd.Flags().BoolVar(&f.insecureSrc, "source-insecure", false, "skip TLS certificate verification for the source (test use only)")
 	cmd.Flags().BoolVar(&f.insecureDst, "dest-insecure", false, "skip TLS certificate verification for the destination, for example a self-signed server on your own network")
 	cmd.Flags().BoolVar(&f.trace, "trace", false, "print the raw IMAP conversation to stderr, with credentials redacted")
@@ -335,6 +343,7 @@ func runSync(ctx context.Context, out io.Writer, f syncFlags) error {
 		Delete2Duplicates:   dedupOn,
 		NoDelete2Duplicates: dedupOff,
 		NoSubscribe:         !f.subscribe,
+		Delete1:             resolveDelete1(f, pair),
 		Delete2:             resolveDelete2(f, pair),
 		DeleteCeiling:       f.deleteCeiling,
 		Force:               f.force,
@@ -406,6 +415,14 @@ func writeFolderTable(p *printer, report syncer.Report, dryRun bool) {
 	if filtered > 0 {
 		left = "\tFILTERED"
 	}
+	deletedSrc := report.DeletedSource()
+	srcRemovals := ""
+	if deletedSrc > 0 {
+		srcRemovals = "\tDELETED1"
+		if dryRun {
+			srcRemovals = "\tTO DELETE1"
+		}
+	}
 	// Likewise deletion: the column appears when the run was allowed to delete,
 	// not only when it did, because "--delete2 and nothing went" is itself the
 	// answer to the question the flag asks.
@@ -421,8 +438,8 @@ func writeFolderTable(p *printer, report syncer.Report, dryRun bool) {
 	if dryRun {
 		deletedHeading = strings.Replace(removals, "\tDELETED", "\tTO DELETE", 1)
 	}
-	t.printf("SOURCE\tDESTINATION\tMESSAGES\t%s\tADOPTED\tALREADY%s%s%s\tFAILED\n",
-		copiedHeading, gone, left, deletedHeading)
+	t.printf("SOURCE\tDESTINATION\tMESSAGES\t%s\tADOPTED\tALREADY%s%s%s%s\tFAILED\n",
+		copiedHeading, gone, left, srcRemovals, deletedHeading)
 	for _, fr := range report.Folders {
 		status := ""
 		if fr.Err != nil {
@@ -434,15 +451,18 @@ func writeFolderTable(p *printer, report syncer.Report, dryRun bool) {
 		if filtered > 0 {
 			left = fmt.Sprintf("\t%d", fr.Filtered)
 		}
+		if deletedSrc > 0 {
+			srcRemovals = fmt.Sprintf("\t%d", fr.DeletedSource)
+		}
 		if removals != "" {
 			removals = fmt.Sprintf("\t%d", fr.Deleted)
 			if refused > 0 {
 				removals += fmt.Sprintf("\t%d", fr.Refused)
 			}
 		}
-		t.printf("%s\t%s\t%d\t%d\t%d\t%d%s%s%s\t%d%s\n",
+		t.printf("%s\t%s\t%d\t%d\t%d\t%d%s%s%s%s\t%d%s\n",
 			fr.Source, fr.Dest, fr.Messages, fr.Copied, fr.Adopted, fr.AlreadyDone,
-			gone, left, removals, fr.Failed, status)
+			gone, left, srcRemovals, removals, fr.Failed, status)
 	}
 	flush()
 }
@@ -588,6 +608,15 @@ func writeHeaderlessNote(p *printer, report syncer.Report) {
 // measures the real ceiling, and put that number in the config where it will
 // not have to be rediscovered.
 const autoConnections = 16
+
+// resolveDelete1 decides whether this run may delete confirmed copies from the
+// source, using the same CLI-over-config precedence as resolveDelete2.
+func resolveDelete1(f syncFlags, pair config.Pair) bool {
+	if f.delete1Set {
+		return f.delete1
+	}
+	return pair.Delete1
+}
 
 // resolveDelete2 decides whether this run may delete destination messages.
 //
@@ -780,8 +809,12 @@ func (f syncFlags) destOAuth() config.OAuth {
 
 // folderOptions merges the configuration file's folder rules with the flags.
 func folderOptions(f syncFlags, cfg config.Folders) (folder.Options, error) {
+	automap := f.automap
+	if !f.automapSet && cfg.Map != "" {
+		automap = cfg.Map == config.MapSpecialUse
+	}
 	opts := folder.Options{
-		Automap:        f.automap || cfg.Map == config.MapSpecialUse,
+		Automap:        automap,
 		IncludeVirtual: f.includeVirtual,
 		Only:           f.only,
 		DestSubfolder:  f.subfolder,
@@ -1069,6 +1102,7 @@ func dialer(ep config.Endpoint, f syncFlags, insecure bool, trace io.Writer) poo
 			Credential:         cred,
 			DebugWriter:        trace,
 			Timeout:            f.dialTimeout,
+			CommandTimeout:     f.commandTimeout,
 			InsecureSkipVerify: insecure,
 		})
 	}
@@ -1422,6 +1456,13 @@ func writeSyncReport(out io.Writer, report syncer.Report, elapsed time.Duration,
 	}
 	if filtered := report.Filtered(); filtered > 0 {
 		goneWord += fmt.Sprintf("%d filtered out, ", filtered)
+	}
+	if deletedSrc := report.DeletedSource(); deletedSrc > 0 {
+		verb := "deleted from source"
+		if dryRun {
+			verb = "to delete from source"
+		}
+		goneWord += fmt.Sprintf("%d %s, ", deletedSrc, verb)
 	}
 	if deleted > 0 {
 		verb := "deleted"

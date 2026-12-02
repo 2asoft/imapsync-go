@@ -14,7 +14,7 @@ commands, which are what `imapsync-go sync` takes directly.
 
 ## imapsync options
 
-218 options: 39 translate to a native flag, 16 build an endpoint URL, 70 are accepted and do nothing, and 93 are refused.
+218 options: 40 translate to a native flag, 16 build an endpoint URL, 71 are accepted and do nothing, and 91 are refused.
 
 A **refused** option stops the run rather than being quietly dropped: an
 option that changes which messages move, or where they land, is not something to
@@ -39,6 +39,7 @@ happens here.
 | `--debuglist` | on/off | becomes `--log-level debug` |
 | `--debugmemory` | on/off | becomes `--log-level debug` |
 | `--debugsig` | on/off | becomes `--log-level debug` |
+| `--delete1` | on/off | becomes `--delete1` |
 | `--delete2` | on/off | becomes `--delete2` |
 | `--delete2duplicates` | on/off | becomes `--delete2duplicates` |
 | `--dry` | on/off | becomes `--dry-run` |
@@ -118,6 +119,7 @@ happens here.
 | `--errorsmax` | integer | a run gives up after a run of failures with nothing copied in between, which is not a count of errors |
 | `--exchange1` | — | it does nothing in imapsync either |
 | `--exchange2` | — | it does nothing in imapsync either |
+| `--expunge1`<br>`--expunge` | on/off | --delete1 expunges by UID as part of deleting<br>`--noexpunge1`: refused, this tool cannot mark messages deleted and leave them; --delete1 expunges what it deletes |
 | `--expunge2` | on/off | --delete2 expunges by UID as part of deleting<br>`--noexpunge2`: refused, this tool cannot mark messages deleted and leave them; --delete2 expunges what it deletes |
 | `--expungeaftereach` | on/off | deletions are expunged by UID as they are made<br>`--noexpungeaftereach`: ignored, this is already what happens |
 | `--fastio1` | on/off | connection tuning; this tool opens several connections instead, see --source-connections and --dest-connections<br>`--nofastio1`: ignored, connection tuning; this tool opens several connections instead, see --source-connections and --dest-connections |
@@ -173,7 +175,6 @@ happens here.
 | `--authuser2` | string | authenticating as one user to act as another is not implemented |
 | `--debugcrossduplicates` | on/off | duplicates are found within a folder, not across folders |
 | `--debugsleep` | number | an imapsync test hook |
-| `--delete1` | on/off | this tool opens the source read-only and will not delete from it |
 | `--delete1emptyfolders` | — | this tool never deletes folders |
 | `--delete2folders` | on/off | this tool never deletes folders |
 | `--delete2foldersbutnot` | string | this tool never deletes folders |
@@ -185,7 +186,6 @@ happens here.
 | `--domino2` | — | it sets a backslash folder separator and a namespace prefix, neither of which this tool can be told to use |
 | `--exitonload` | on/off | stopping when the machine is busy is not implemented |
 | `--exitwhenover` | integer | stopping after a number of bytes is not implemented, and ignoring it would transfer more than asked |
-| `--expunge1`<br>`--expunge` | on/off | this tool opens the source read-only and will not expunge it |
 | `--extra` | string (repeatable) | an imapsync internal |
 | `--f1f2h` | key=value (repeatable) | an imapsync internal; use --f1f2 to map folders |
 | `--filterbuggyflags` | on/off | flags are copied as the source has them |
@@ -321,7 +321,9 @@ Examples:
 Flags:
       --age-basis string                            which date --max-age and --min-age measure from: "sent" (the Date: header) or "internal" (arrival in the mailbox) (default "sent")
       --automap                                     map special folders such as Sent and Trash onto the destination's own names (default true)
+      --command-timeout duration                    maximum duration for a single IMAP command before closing and retrying the connection (default 5m0s)
       --config string                               path to a configuration file
+      --delete1                                     delete source messages after they are confirmed present on the destination (requires UIDPLUS on the source)
       --delete2                                     delete destination messages whose source counterpart is gone
       --delete2-ceiling float                       refuse to delete more than this fraction of a folder's copied messages in one run (default 0.1)
       --delete2duplicates                           remove messages the destination holds more than once, keeping one (implied by --delete2; give --delete2duplicates=false to decline)

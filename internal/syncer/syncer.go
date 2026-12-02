@@ -193,6 +193,11 @@ type Options struct {
 	// the owner cannot see may as well not have been copied.
 	NoSubscribe bool
 
+	// Delete1 removes source messages after they are confirmed present on the
+	// destination. Off by default; when off, the source is opened read-only.
+	// Cannot be combined with Delete2.
+	Delete1 bool
+
 	// Delete2 removes destination messages whose source counterpart is gone.
 	//
 	// This is imapsync's --delete2: the destination ends up looking like the
@@ -353,6 +358,9 @@ type FolderReport struct {
 	// Reflagged is how many had their flags brought back into line on the
 	// destination without being copied again.
 	Reflagged int
+	// DeletedSource is how many messages were removed from the source after
+	// being confirmed on the destination (--delete1).
+	DeletedSource int
 	// Deleted is how many were removed from the destination because the source
 	// no longer has them.
 	Deleted int
@@ -467,6 +475,15 @@ func (r Report) Filtered() int {
 	return n
 }
 
+// DeletedSource is how many messages the run removed from the source (--delete1).
+func (r Report) DeletedSource() int {
+	n := 0
+	for _, f := range r.Folders {
+		n += f.DeletedSource
+	}
+	return n
+}
+
 // Deleted is how many messages the run removed from the destination.
 func (r Report) Deleted() int {
 	n := 0
@@ -559,6 +576,10 @@ func (h *health) verdict() error {
 // should not strand the rest of an account. Only a failure to plan the run at
 // all, or cancellation, returns an error.
 func (s *Syncer) Run(ctx context.Context) (Report, error) {
+	if s.opts.Delete1 && s.opts.Delete2 {
+		return Report{}, errors.New("--delete1 and --delete2 cannot be used together: deleting copied messages from the source would cause --delete2 to delete them from the destination")
+	}
+
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	hp := &health{ceiling: int64(s.opts.GiveUpAfter), stop: stop}
@@ -885,6 +906,12 @@ func (s *Syncer) delim(ctx context.Context, c imapx.Conn, folders []imapx.Folder
 	return ""
 }
 
+// adoptedEntry is one unclaimed destination message recorded for adoption.
+type adoptedEntry struct {
+	uid   uint32
+	flags string
+}
+
 // adoption is a destination folder indexed by message identity, used to
 // recognise messages that are already there.
 //
@@ -893,22 +920,22 @@ func (s *Syncer) delim(ctx context.Context, c imapx.Conn, folders []imapx.Folder
 // One bulk pass over the destination's headers costs the size of the
 // destination, which on a genuine first sync is nothing at all.
 //
-// Digests map to a *list* of UIDs, and adopting consumes one. Two identical
+// Digests map to a *list* of entries, and adopting consumes one. Two identical
 // messages in the source are two messages, not one, and must end up as two at
 // the destination.
-type adoption map[string][]uint32
+type adoption map[string][]adoptedEntry
 
 // take claims a destination message for a source identity.
 //
 // Weak identities are excluded when the index is built rather than here, so
 // nothing thin enough to match the wrong message is ever in it.
-func (a adoption) take(id ident.Identity) (uint32, bool) {
-	uids := a[id.Digest]
-	if len(uids) == 0 {
-		return 0, false
+func (a adoption) take(id ident.Identity) (adoptedEntry, bool) {
+	entries := a[id.Digest]
+	if len(entries) == 0 {
+		return adoptedEntry{}, false
 	}
-	a[id.Digest] = uids[1:]
-	return uids[0], true
+	a[id.Digest] = entries[1:]
+	return entries[0], true
 }
 
 // headerless reports that a server answered with no header at all for a message
@@ -973,7 +1000,10 @@ func (s *Syncer) indexDestination(ctx context.Context, dst imapx.Conn, folderID 
 			if id.Weak {
 				continue
 			}
-			index[id.Digest] = append(index[id.Digest], meta.UID)
+			index[id.Digest] = append(index[id.Digest], adoptedEntry{
+				uid:   meta.UID,
+				flags: flagText(copyableFlagsFor(meta.Flags, box.PermanentFlags)),
+			})
 			indexed++
 		}
 	}
@@ -1067,7 +1097,7 @@ func (l *live) deduplicated(n int) {
 }
 
 // adopt claims a destination message for a source identity, if one is free.
-func (l *live) adopt(id ident.Identity) (uint32, bool) {
+func (l *live) adopt(id ident.Identity) (adoptedEntry, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.index.take(id)
@@ -1096,6 +1126,12 @@ func (l *live) vanished(n int) {
 func (l *live) filtered(n int) {
 	l.mu.Lock()
 	l.report.Filtered += n
+	l.mu.Unlock()
+}
+
+func (l *live) deletedSource(n int) {
+	l.mu.Lock()
+	l.report.DeletedSource += n
 	l.mu.Unlock()
 }
 
@@ -1282,6 +1318,10 @@ func (s *Syncer) syncFolder(ctx context.Context, pair folder.Pair, hp *health) (
 		return lv.snapshot(), err
 	}
 
+	if err := s.deleteSourceCopied(ctx, pair, p, lv); err != nil {
+		return lv.snapshot(), err
+	}
+
 	// The stored modseq is what the next run's fast path trusts, and it means
 	// one specific thing: everything the source held at that point is on the
 	// destination. Advancing it after a folder that left messages behind would
@@ -1291,7 +1331,7 @@ func (s *Syncer) syncFolder(ctx context.Context, pair folder.Pair, hp *health) (
 	// time.
 	fr := lv.snapshot()
 	modseq := p.src.HighestModSeq
-	if fr.Failed > 0 {
+	if fr.Failed > 0 || fr.DeletedSource > 0 {
 		modseq = 0
 	}
 	// A filtered run has the same problem for a different reason, and it is the
@@ -1391,7 +1431,7 @@ func (s *Syncer) resyncFlags(ctx context.Context, pair folder.Pair, p *prepared,
 		if !ok {
 			continue
 		}
-		flags := copyableFlags(fs.Flags)
+		flags := copyableFlagsFor(fs.Flags, p.dst.PermanentFlags)
 		text := flagText(flags)
 		if text == flagText(strings.Fields(m.Flags)) {
 			continue
@@ -1530,6 +1570,12 @@ func (s *Syncer) canSkip(ctx context.Context, row state.Folder, src imapx.Mailbo
 // that no longer exists; and --full is how someone who suspects the destination
 // has drifted asks for everything to be checked.
 func (s *Syncer) unchanged(row state.Folder, src imapx.Mailbox) bool {
+	// A run asked to delete copied messages from the source must examine the
+	// folder even when the source modseq has not moved, because previously
+	// copied messages may still sit on the source waiting to be expunged.
+	if s.opts.Delete1 {
+		return false
+	}
 	// A folder whose deletions are not carried out up to this same point has
 	// changed in a way this run cares about, whatever the modseq says.
 	if s.opts.Delete2 && row.SrcDeletedThrough != src.HighestModSeq {
@@ -1619,8 +1665,8 @@ func (s *Syncer) prepareFolder(ctx context.Context, pair folder.Pair, lv *live) 
 	if p.todo, err = s.searchedInto(ctx, src, p.todo, lv.filtered); err != nil {
 		return nil, err
 	}
-	if s.opts.Delete2 {
-		// Sorted so the deletion pass can ask "is this UID still there" by
+	if s.opts.Delete1 || s.opts.Delete2 {
+		// Sorted so deletion passes can ask "is this UID still there" by
 		// binary search rather than by building a second map the size of the
 		// mailbox. Most servers list in order already; sorting a sorted slice
 		// costs a scan.
@@ -2433,6 +2479,86 @@ func (s *Syncer) removeDestDuplicates(ctx context.Context, pair folder.Pair, p *
 	return nil
 }
 
+// deleteBatch bounds how many UIDs one UID STORE / UID EXPUNGE command names
+// so large folders never produce an oversized IMAP command line.
+const deleteBatch = 1000
+
+// deleteSourceCopied removes source messages that are confirmed present on the
+// destination (StateDone with a recorded destination UID).
+//
+// Messages that failed to copy, were filtered out, or are still in flight are
+// never in Mirrored and therefore survive on the source. Requires UIDPLUS on
+// the source so pre-existing \Deleted messages are never purged by plain
+// EXPUNGE.
+func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *prepared, lv *live) (err error) {
+	if !s.opts.Delete1 || p.skipped {
+		return nil
+	}
+
+	// Read fresh from SQLite rather than p.mirror so rows settled by
+	// settleDuplicates are included.
+	mirrors, err := s.db.Mirrored(ctx, p.folderID, p.src.UIDValidity, p.dst.UIDValidity)
+	if err != nil {
+		return err
+	}
+	if len(mirrors) == 0 || len(p.live) == 0 {
+		return nil
+	}
+
+	var uids []uint32
+	for _, m := range mirrors {
+		if m.DstUID == 0 {
+			continue
+		}
+		if _, found := slices.BinarySearch(p.live, m.SrcUID); found {
+			uids = append(uids, m.SrcUID)
+		}
+	}
+	if len(uids) == 0 {
+		return nil
+	}
+	slices.Sort(uids)
+
+	lease, err := s.src.Acquire(ctx, pair.Source)
+	if err != nil {
+		return fmt.Errorf("acquiring source connection for deletion: %w", err)
+	}
+	defer func() { lease.Release(err) }()
+	src := lease.Conn()
+
+	if err = checkNumbering(lease, p, pair.Source); err != nil {
+		return err
+	}
+	srcBox, err := src.Select(ctx, pair.Source, imapx.SelectOptions{ReadOnly: false})
+	if err != nil {
+		return fmt.Errorf("selecting source mailbox for deletion: %w", err)
+	}
+	if srcBox.UIDValidity != p.src.UIDValidity {
+		return fmt.Errorf("%w: %q had UIDVALIDITY %d and now has %d; it will be resynced on the next run",
+			errRenumbered, pair.Source, p.src.UIDValidity, srcBox.UIDValidity)
+	}
+	if srcBox.ReadOnly {
+		return fmt.Errorf("source mailbox %q is read-only and cannot be deleted from", pair.Source)
+	}
+
+	for chunk := range slices.Chunk(uids, deleteBatch) {
+		if err = src.DeleteMessages(ctx, chunk); err != nil {
+			return fmt.Errorf("deleting %d messages from source %q: %w", len(chunk), pair.Source, err)
+		}
+		write, cancel := context.WithTimeout(context.WithoutCancel(ctx), stateWriteGrace)
+		err = s.db.ForgetMessages(write, p.folderID, p.src.UIDValidity, chunk)
+		cancel()
+		if err != nil {
+			return err
+		}
+		lv.deletedSource(len(chunk))
+	}
+
+	s.log.Info("deleted copied messages from source",
+		"source", pair.Source, "messages", len(uids))
+	return nil
+}
+
 // deleteVanished removes destination messages the source no longer accounts
 // for, so that the destination ends up looking like the source.
 func (s *Syncer) deleteVanished(ctx context.Context, pair folder.Pair, p *prepared, lv *live) (err error) {
@@ -2653,7 +2779,7 @@ func (s *Syncer) fetchOne(
 	if headerless(meta) {
 		lv.sourceHeaderless()
 	}
-	flags := copyableFlags(meta.Flags)
+	flags := copyableFlagsFor(meta.Flags, p.dst.PermanentFlags)
 
 	row := state.Message{
 		FolderID:       p.folderID,
@@ -2668,20 +2794,26 @@ func (s *Syncer) fetchOne(
 		row.StampID = id.StampValue()
 	}
 
-	if err := s.db.BeginAppend(ctx, row); err != nil {
-		return fmt.Errorf("recording message %d as in flight: %w", meta.UID, err)
-	}
-
 	// Already there — from an earlier run whose database was lost, or from a
 	// destination that was not empty to begin with. Record the mapping instead
 	// of making a second copy. This happens before the body is fetched, not
 	// after: on a 400k-message folder the difference is hours of transfer.
-	if dstUID, ok := lv.adopt(id); ok {
-		if err := s.db.CompleteAppend(ctx, p.folderID, p.src.UIDValidity, meta.UID, p.dst.UIDValidity, dstUID); err != nil {
+	if adopted, ok := lv.adopt(id); ok {
+		// Store the destination's actual flags so resyncFlags detects and
+		// updates any difference between source and destination.
+		row.Flags = adopted.flags
+		if err := s.db.BeginAppend(ctx, row); err != nil {
+			return fmt.Errorf("recording message %d as in flight: %w", meta.UID, err)
+		}
+		if err := s.db.CompleteAppend(ctx, p.folderID, p.src.UIDValidity, meta.UID, p.dst.UIDValidity, adopted.uid); err != nil {
 			return fmt.Errorf("recording message %d as adopted: %w", meta.UID, err)
 		}
 		lv.adopted(1)
 		return nil
+	}
+
+	if err := s.db.BeginAppend(ctx, row); err != nil {
+		return fmt.Errorf("recording message %d as in flight: %w", meta.UID, err)
 	}
 
 	// Waited for before the budget is charged, and that order is the point: a
@@ -2921,6 +3053,9 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 		// The mailbox does not exist yet, so everything in the source is new
 		// and there is no state to consult.
 		fr.Copied = fr.Messages
+		if s.opts.Delete1 {
+			fr.DeletedSource = fr.Copied
+		}
 		return fr, nil
 	}
 
@@ -2971,6 +3106,9 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 
 	if err := s.dryRunFilter(ctx, src, todo, &fr); err != nil {
 		return fr, err
+	}
+	if s.opts.Delete1 {
+		fr.DeletedSource = fr.AlreadyDone + fr.Copied
 	}
 
 	if s.opts.Delete2 {
@@ -3288,12 +3426,44 @@ func (s *Syncer) locate(ctx context.Context, dst imapx.Conn, id ident.Identity, 
 // \Recent is per-session and assigned by the destination; sending it back is
 // meaningless at best and rejected at worst.
 func copyableFlags(flags []string) []string {
+	return copyableFlagsFor(flags, nil)
+}
+
+// copyableFlagsFor drops \Recent and any flag the destination mailbox's
+// PERMANENTFLAGS does not accept.
+//
+// When permanent is empty (server omitted PERMANENTFLAGS) or contains \*,
+// every non-\Recent flag is kept. Otherwise only flags listed in permanent
+// (matched case-insensitively per RFC 3501) survive.
+func copyableFlagsFor(flags, permanent []string) []string {
+	wildcard := len(permanent) == 0
+	if !wildcard {
+		for _, p := range permanent {
+			if p == `\*` {
+				wildcard = true
+				break
+			}
+		}
+	}
+
 	out := make([]string, 0, len(flags))
 	for _, f := range flags {
 		if strings.EqualFold(f, "\\Recent") {
 			continue
 		}
+		if !wildcard && !containsFlagFold(permanent, f) {
+			continue
+		}
 		out = append(out, f)
 	}
 	return out
+}
+
+func containsFlagFold(allowed []string, flag string) bool {
+	for _, a := range allowed {
+		if strings.EqualFold(a, flag) {
+			return true
+		}
+	}
+	return false
 }

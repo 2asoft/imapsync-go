@@ -262,6 +262,59 @@ func TestEveryFolderMapModeIsDistinguishable(t *testing.T) {
 	}
 }
 
+func TestAutomapFlagAndConfigPrecedence(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		flags syncFlags
+		cfg   config.Folders
+		want  bool
+	}{
+		{
+			name:  "default flag without config enables automap",
+			flags: syncFlags{automap: true},
+			cfg:   config.Folders{},
+			want:  true,
+		},
+		{
+			name:  "config map name overrides unset default true flag",
+			flags: syncFlags{automap: true, automapSet: false},
+			cfg:   config.Folders{Map: config.MapName},
+			want:  false,
+		},
+		{
+			name:  "explicit --automap=false overrides config map special-use",
+			flags: syncFlags{automap: false, automapSet: true},
+			cfg:   config.Folders{Map: config.MapSpecialUse},
+			want:  false,
+		},
+		{
+			name:  "explicit --automap=true overrides config map name",
+			flags: syncFlags{automap: true, automapSet: true},
+			cfg:   config.Folders{Map: config.MapName},
+			want:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act
+			opts, err := folderOptions(tc.flags, tc.cfg)
+
+			// Assert
+			if err != nil {
+				t.Fatalf("folderOptions() error = %v", err)
+			}
+			if opts.Automap != tc.want {
+				t.Errorf("Automap = %v, want %v", opts.Automap, tc.want)
+			}
+		})
+	}
+}
+
 // TestDerivePairIDDependsOnBothEndpoints guards a mix-up that would be nearly
 // impossible to diagnose: two migrations sharing a name in one state database,
 // so one's progress is read as the other's and messages are never copied.

@@ -72,6 +72,7 @@ type Pair struct {
 	Dest        Endpoint    `yaml:"dest"`
 	Concurrency Concurrency `yaml:"concurrency"`
 	Folders     Folders     `yaml:"folders"`
+	Delete1     bool        `yaml:"delete1"`
 	Delete2     bool        `yaml:"delete2"`
 }
 
@@ -674,6 +675,9 @@ func (c *Config) Validate() error {
 		// exactly as written.
 		if p.Concurrency.MaxMessagesPerSecond < 0 {
 			return fmt.Errorf("pair %q: max_messages_per_second is negative", p.Name)
+		}
+		if p.Delete1 && p.Delete2 {
+			return fmt.Errorf("pair %q: delete1 and delete2 cannot both be enabled", p.Name)
 		}
 	}
 	return nil
