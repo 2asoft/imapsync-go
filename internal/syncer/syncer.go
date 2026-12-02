@@ -3486,11 +3486,11 @@ func copyableFlags(flags []string) []string {
 // PERMANENTFLAGS does not accept.
 //
 // A nil permanent slice means the server omitted PERMANENTFLAGS (or the backend
-// does not report it), so every non-\Recent flag is kept. A non-nil empty slice
-// represents an explicit PERMANENTFLAGS (), allowing no flags. When \* is
-// present, every non-\Recent flag is kept (servers such as go-imap's
-// imapmemserver advertise only currently-used flags plus \*). Otherwise only
-// flags listed in permanent (matched case-insensitively per RFC 3501) survive.
+// does not report it; note go-imap/v2 also decodes an empty PERMANENTFLAGS ()
+// as nil), so every non-\Recent flag is kept. When \* is present, every
+// non-\Recent flag is kept because servers such as go-imap's imapmemserver
+// advertise only currently-used flags plus \*. Otherwise only flags listed in
+// permanent (matched case-insensitively per RFC 3501) survive.
 func copyableFlagsFor(flags, permanent []string) []string {
 	wildcard := permanent == nil
 	if !wildcard {
