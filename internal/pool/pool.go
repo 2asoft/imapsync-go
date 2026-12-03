@@ -232,6 +232,14 @@ func (l *Lease) Conn() imapx.Conn { return l.c.c }
 // tells you a mailbox has been renumbered except selecting it again.
 func (l *Lease) UIDValidity() uint32 { return l.c.uidValidity }
 
+// InvalidateSelection clears the pool's cached mailbox name and UIDVALIDITY
+// for this connection. Call it before issuing Select or EXAMINE directly on
+// the leased Conn so a later Acquire cannot reuse a stale cached selection.
+func (l *Lease) InvalidateSelection() {
+	l.c.selected = ""
+	l.c.uidValidity = 0
+}
+
 // Release returns the connection to the pool.
 //
 // Pass the error from the work done under the lease, or nil. A connection whose

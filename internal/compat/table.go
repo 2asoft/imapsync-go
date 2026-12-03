@@ -344,7 +344,7 @@ func messageOptions() []*option {
 		no("syncacls!", "access control lists are not copied"),
 		no("idatefromheader!", "this tool takes INTERNALDATE from the source's INTERNALDATE, not from the Date header"),
 		tr("syncduplicates!", "--sync-duplicates"),
-		no("skipcrossduplicates!", "duplicates are found within a folder, not across folders; a message in two mailboxes is filed twice, not repeated"),
+		tr("skipcrossduplicates!", "--skip-cross-duplicates"),
 		no("debugcrossduplicates!", "duplicates are found within a folder, not across folders"),
 		tr("maxmessagespersecond=f", "--max-messages-per-second"),
 		tr("maxbytespersecond=i", "--max-bytes-per-second"),

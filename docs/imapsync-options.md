@@ -14,7 +14,7 @@ commands, which are what `imapsync-go sync` takes directly.
 
 ## imapsync options
 
-218 options: 40 translate to a native flag, 16 build an endpoint URL, 71 are accepted and do nothing, and 91 are refused.
+218 options: 41 translate to a native flag, 16 build an endpoint URL, 71 are accepted and do nothing, and 90 are refused.
 
 A **refused** option stops the run rather than being quietly dropped: an
 option that changes which messages move, or where they land, is not something to
@@ -61,6 +61,7 @@ happens here.
 | `--search` | string | becomes `--source-search --dest-search` |
 | `--search1` | string | becomes `--source-search` |
 | `--search2` | string | becomes `--dest-search` |
+| `--skipcrossduplicates` | on/off | becomes `--skip-cross-duplicates` |
 | `--subfolder2` | string | becomes `--subfolder2` |
 | `--subscribe` | on/off | becomes `--subscribe` |
 | `--syncduplicates` | on/off | becomes `--sync-duplicates` |
@@ -233,7 +234,6 @@ happens here.
 | `--sigignore` | string (repeatable) | signal handling is not configurable |
 | `--sigreconnect` | string (repeatable) | signal handling is not configurable |
 | `--simulong` | number | an imapsync test hook |
-| `--skipcrossduplicates` | on/off | duplicates are found within a folder, not across folders; a message in two mailboxes is filed twice, not repeated |
 | `--skipemptyfolders` | on/off | an empty source folder is always created on the destination, so that the two trees match |
 | `--skipheader` | string | the headers a message is identified by are fixed; changing them changes which messages count as duplicates |
 | `--skipmess` | string | it changes which messages are copied, and this tool would copy all of them instead |
@@ -360,6 +360,7 @@ Flags:
       --pair string                                 pair name within the configuration file
       --progress-interval duration                  how often to report what the sync has done so far; 0 to keep quiet (default 30s)
       --resyncflags                                 bring flags on already-copied messages back into line with the source (default true)
+      --skip-cross-duplicates                       skip copying source messages that already exist in another destination folder
       --source-connections int                      connections to open to the source; overrides the config's concurrency.source (default 16)
       --source-insecure                             skip TLS certificate verification for the source (test use only)
       --source-oauth-cmd string                     command printing an OAuth access token for the source, re-run when the server refuses the one held

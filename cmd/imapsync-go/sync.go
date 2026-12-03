@@ -115,6 +115,7 @@ type syncFlags struct {
 	noResyncFlags        bool
 	verifyDest           bool
 	syncDuplicates       bool
+	skipCrossDuplicates  bool
 	delete2Duplicates    bool
 	delete2DuplicatesSet bool
 	subscribe            bool
@@ -227,6 +228,7 @@ watch for authentication failures.`,
 	// is the way off.
 	cmd.Flags().BoolVar(&f.verifyDest, "verify-dest", true, "check the destination still holds the copies the state database recorded, and copy back any it does not")
 	cmd.Flags().BoolVar(&f.syncDuplicates, "sync-duplicates", false, "copy a folder's repeated messages once each instead of once in total")
+	cmd.Flags().BoolVar(&f.skipCrossDuplicates, "skip-cross-duplicates", false, "skip copying source messages that already exist in another destination folder")
 	cmd.Flags().BoolVar(&f.delete2Duplicates, "delete2duplicates", false, "remove messages the destination holds more than once, keeping one (implied by --delete2; give --delete2duplicates=false to decline)")
 	cmd.Flags().BoolVar(&f.subscribe, "subscribe", true, "subscribe to destination folders as they are created, so clients show them")
 	cmd.Flags().BoolVar(&f.delete1, "delete1", false, "delete source messages after they are confirmed present on the destination (requires UIDPLUS on the source)")
@@ -340,6 +342,7 @@ func runSync(ctx context.Context, out io.Writer, f syncFlags) error {
 		NoResyncFlags:       f.noResyncFlags || !f.resyncFlags,
 		NoVerifyDest:        !f.verifyDest,
 		SyncDuplicates:      f.syncDuplicates,
+		SkipCrossDuplicates: f.skipCrossDuplicates,
 		Delete2Duplicates:   dedupOn,
 		NoDelete2Duplicates: dedupOff,
 		NoSubscribe:         !f.subscribe,
@@ -415,6 +418,11 @@ func writeFolderTable(p *printer, report syncer.Report, dryRun bool) {
 	if filtered > 0 {
 		left = "\tFILTERED"
 	}
+	crossDups := report.CrossDuplicates()
+	cross := ""
+	if crossDups > 0 {
+		cross = "\tCROSS-DUP"
+	}
 	deletedSrc := report.DeletedSource()
 	srcRemovals := ""
 	if deletedSrc > 0 {
@@ -438,8 +446,8 @@ func writeFolderTable(p *printer, report syncer.Report, dryRun bool) {
 	if dryRun {
 		deletedHeading = strings.Replace(removals, "\tDELETED", "\tTO DELETE", 1)
 	}
-	t.printf("SOURCE\tDESTINATION\tMESSAGES\t%s\tADOPTED\tALREADY%s%s%s%s\tFAILED\n",
-		copiedHeading, gone, left, srcRemovals, deletedHeading)
+	t.printf("SOURCE\tDESTINATION\tMESSAGES\t%s\tADOPTED\tALREADY%s%s%s%s%s\tFAILED\n",
+		copiedHeading, gone, left, cross, srcRemovals, deletedHeading)
 	for _, fr := range report.Folders {
 		status := ""
 		if fr.Err != nil {
@@ -451,6 +459,9 @@ func writeFolderTable(p *printer, report syncer.Report, dryRun bool) {
 		if filtered > 0 {
 			left = fmt.Sprintf("\t%d", fr.Filtered)
 		}
+		if crossDups > 0 {
+			cross = fmt.Sprintf("\t%d", fr.CrossDuplicates)
+		}
 		if deletedSrc > 0 {
 			srcRemovals = fmt.Sprintf("\t%d", fr.DeletedSource)
 		}
@@ -460,9 +471,9 @@ func writeFolderTable(p *printer, report syncer.Report, dryRun bool) {
 				removals += fmt.Sprintf("\t%d", fr.Refused)
 			}
 		}
-		t.printf("%s\t%s\t%d\t%d\t%d\t%d%s%s%s%s\t%d%s\n",
+		t.printf("%s\t%s\t%d\t%d\t%d\t%d%s%s%s%s%s\t%d%s\n",
 			fr.Source, fr.Dest, fr.Messages, fr.Copied, fr.Adopted, fr.AlreadyDone,
-			gone, left, srcRemovals, removals, fr.Failed, status)
+			gone, left, cross, srcRemovals, removals, fr.Failed, status)
 	}
 	flush()
 }
@@ -1456,6 +1467,9 @@ func writeSyncReport(out io.Writer, report syncer.Report, elapsed time.Duration,
 	}
 	if filtered := report.Filtered(); filtered > 0 {
 		goneWord += fmt.Sprintf("%d filtered out, ", filtered)
+	}
+	if crossDups := report.CrossDuplicates(); crossDups > 0 {
+		goneWord += fmt.Sprintf("%d cross-duplicates skipped, ", crossDups)
 	}
 	if deletedSrc := report.DeletedSource(); deletedSrc > 0 {
 		verb := "deleted from source"

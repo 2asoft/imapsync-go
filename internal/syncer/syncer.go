@@ -185,6 +185,11 @@ type Options struct {
 	// not.
 	SyncDuplicates bool
 
+	// SkipCrossDuplicates skips copying any source message that already exists
+	// in another selectable destination folder, matched by header digest,
+	// X-Imapsync-Go-Id stamp, or Message-ID.
+	SkipCrossDuplicates bool
+
 	// NoSubscribe leaves destination folders this run creates unsubscribed.
 	//
 	// Negative for the same reason as NoResyncFlags: subscribing is imapsync's
@@ -261,6 +266,11 @@ type Syncer struct {
 	// earlier runs, so a count that is too low by this run's own copies cannot
 	// make it miss anything — it can only make it look, and looking is correct.
 	destStatus map[string]imapx.Folder
+
+	// crossIndex holds identities indexed across all destination folders when
+	// opts.SkipCrossDuplicates is enabled. Written before pass() starts and
+	// updated thread-safely as messages are claimed and appended.
+	crossIndex *crossIndex
 }
 
 // New returns a syncer over two connection pools.
@@ -355,6 +365,10 @@ type FolderReport struct {
 	// its mind: a message excluded by --minage today is copied once it is old
 	// enough, which is why a run that filtered anything records no watermark.
 	Filtered int
+	// CrossDuplicates is how many source messages were skipped because an
+	// identical message already exists in another destination folder
+	// (--skip-cross-duplicates).
+	CrossDuplicates int
 	// Reflagged is how many had their flags brought back into line on the
 	// destination without being copied again.
 	Reflagged int
@@ -422,6 +436,16 @@ func (r Report) Vanished() int {
 	n := 0
 	for _, f := range r.Folders {
 		n += f.Vanished
+	}
+	return n
+}
+
+// CrossDuplicates sums the source messages skipped because an identical
+// message already exists in another destination folder.
+func (r Report) CrossDuplicates() int {
+	n := 0
+	for _, f := range r.Folders {
+		n += f.CrossDuplicates
 	}
 	return n
 }
@@ -579,6 +603,9 @@ func (s *Syncer) Run(ctx context.Context) (Report, error) {
 	if s.opts.Delete1 && s.opts.Delete2 {
 		return Report{}, errors.New("--delete1 and --delete2 cannot be used together: deleting copied messages from the source would cause --delete2 to delete them from the destination")
 	}
+	if s.opts.Delete2 && s.opts.SkipCrossDuplicates {
+		return Report{}, errors.New("--delete2 and --skip-cross-duplicates cannot be used together: a message moved between source folders would be skipped by the new folder and deleted from the old one")
+	}
 
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -594,6 +621,11 @@ func (s *Syncer) Run(ctx context.Context) (Report, error) {
 	}
 
 	report := Report{Skips: plan.Skips}
+	if s.opts.SkipCrossDuplicates && len(plan.Pairs) > 0 {
+		if err := s.buildCrossIndex(ctx); err != nil {
+			return report, err
+		}
+	}
 	if err := s.createFolders(ctx, plan.Creates, &report); err != nil {
 		return report, err
 	}
@@ -1129,6 +1161,12 @@ func (l *live) filtered(n int) {
 	l.mu.Unlock()
 }
 
+func (l *live) crossDuplicate(n int) {
+	l.mu.Lock()
+	l.report.CrossDuplicates += n
+	l.mu.Unlock()
+}
+
 func (l *live) deletedSource(n int) {
 	l.mu.Lock()
 	l.report.DeletedSource += n
@@ -1347,7 +1385,7 @@ func (s *Syncer) syncFolder(ctx context.Context, pair folder.Pair, hp *health) (
 	// So a run that filtered anything keeps its old watermark and pays for a
 	// full diff next time. Filtering nothing costs nothing: if the selection
 	// excluded no message here, the folder really is mirrored.
-	if fr.Filtered > 0 {
+	if fr.Filtered > 0 || fr.CrossDuplicates > 0 {
 		modseq = 0
 	}
 	// Deletions are watermarked separately, because they are a separate
@@ -1881,8 +1919,12 @@ type pendingAppend struct {
 	// body is the message as it will be appended, stamp included. Its length is
 	// the literal size: it is what was actually read, never RFC822.SIZE (§3.7).
 	body []byte
-	// release returns this message's share of the byte budget. It is idempotent.
+	// release returns this message's share of the byte budget (and releases
+	// any uncommitted cross-duplicate claim). It is idempotent.
 	release func()
+	// commitCross converts an in-flight cross-duplicate claim into permanent
+	// presence once APPEND succeeds. May be nil.
+	commitCross func()
 }
 
 // copyFolder copies every message the setup stage listed.
@@ -2848,7 +2890,30 @@ func (s *Syncer) fetchOne(
 			return fmt.Errorf("recording message %d as adopted: %w", meta.UID, err)
 		}
 		lv.adopted(1)
+		if s.crossIndex != nil {
+			s.crossIndex.addPermanent(id, p.dst.Name)
+		}
 		return nil
+	}
+
+	var commitCross, releaseCross func()
+	if s.crossIndex != nil {
+		claimed, err := s.crossIndex.claim(ctx, id, p.dst.Name)
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			lv.crossDuplicate(1)
+			return nil
+		}
+		var crossOnce sync.Once
+		commitCross = func() { crossOnce.Do(func() { s.crossIndex.commit(id, p.dst.Name) }) }
+		releaseCross = func() { crossOnce.Do(func() { s.crossIndex.release(id) }) }
+		defer func() {
+			if releaseCross != nil {
+				releaseCross()
+			}
+		}()
 	}
 
 	if err := s.db.BeginAppend(ctx, row); err != nil {
@@ -2921,6 +2986,14 @@ func (s *Syncer) fetchOne(
 		}
 	}
 
+	itemRelease := release
+	if releaseCross != nil {
+		rc := releaseCross
+		itemRelease = func() {
+			release()
+			rc()
+		}
+	}
 	item := &pendingAppend{
 		uid:          meta.UID,
 		id:           id,
@@ -2928,10 +3001,12 @@ func (s *Syncer) fetchOne(
 		flags:        flags,
 		internalDate: meta.InternalDate,
 		body:         buf.Bytes(),
-		release:      release,
+		release:      itemRelease,
+		commitCross:  commitCross,
 	}
 	select {
 	case pending <- item:
+		releaseCross = nil
 		return nil
 	case <-ctx.Done():
 		release()
@@ -3025,6 +3100,9 @@ func (s *Syncer) record(
 	if err := s.db.CompleteAppend(settled, p.folderID, p.src.UIDValidity, item.uid, dstUIDValidity, dstUID); err != nil {
 		return fmt.Errorf("recording message %d as copied: %w", item.uid, err)
 	}
+	if item.commitCross != nil {
+		item.commitCross()
+	}
 	lv.copied()
 	return nil
 }
@@ -3089,9 +3167,28 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 	fr.Messages = int(srcBox.NumMessages)
 
 	if pair.CreateDest {
-		// The mailbox does not exist yet, so everything in the source is new
-		// and there is no state to consult.
-		fr.Copied = fr.Messages
+		// The mailbox does not exist yet, so there is no per-folder state to
+		// consult. When no search, filter, or cross-folder duplicate check is
+		// active, every source message would be copied.
+		if s.crossIndex == nil && !s.filter.Active() && s.opts.SourceSearch.IsZero() {
+			fr.Copied = fr.Messages
+			if s.opts.Delete1 {
+				fr.DeletedSource = fr.Copied
+			}
+			return fr, nil
+		}
+		uids, err := src.AllUIDs(ctx)
+		if err != nil {
+			return fr, fmt.Errorf("enumerating source messages: %w", err)
+		}
+		todo, err := s.searchedInto(ctx, src, uids, func(n int) { fr.Filtered += n })
+		if err != nil {
+			return fr, err
+		}
+		fr.Copied = len(todo)
+		if err := s.dryRunFilterAndCrossDup(ctx, src, pair.Dest, nil, todo, &fr); err != nil {
+			return fr, err
+		}
 		if s.opts.Delete1 {
 			fr.DeletedSource = fr.Copied
 		}
@@ -3147,7 +3244,20 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 	}
 	fr.Copied = len(todo)
 
-	if err := s.dryRunFilter(ctx, src, todo, &fr); err != nil {
+	var unclaimedAdoptable map[string]int
+	if s.crossIndex != nil && len(todo) > 0 {
+		dstUV := s.crossIndex.folderValidity(pair.Dest)
+		kept := row.SrcUIDValidity == srcBox.UIDValidity && row.DstUIDValidity == dstUV
+		if row.LastSync.IsZero() || !kept {
+			claimed, err := s.db.ClaimedDestUIDs(ctx, row.ID, dstUV)
+			if err != nil {
+				return fr, fmt.Errorf("reading claimed destination messages: %w", err)
+			}
+			unclaimedAdoptable = s.crossIndex.unclaimedAdoption(pair.Dest, claimed)
+		}
+	}
+
+	if err := s.dryRunFilterAndCrossDup(ctx, src, pair.Dest, unclaimedAdoptable, todo, &fr); err != nil {
 		return fr, err
 	}
 	if s.opts.Delete1 {
@@ -3161,7 +3271,7 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 				return fr, err
 			}
 		}
-		fr.DeletedSource = len(already) + fr.Copied
+		fr.DeletedSource = len(already) + fr.Copied + fr.Adopted
 	}
 
 	if s.opts.Delete2 {
@@ -3271,29 +3381,46 @@ func (s *Syncer) dryRunVerify(ctx context.Context, pair folder.Pair, folderID in
 // todo is the list the caller counted as Copied, handed over rather than
 // recomputed, so that the preview and the count it adjusts cannot come to
 // disagree about which messages this folder would copy.
-func (s *Syncer) dryRunFilter(ctx context.Context, src imapx.Conn, todo []uint32, fr *FolderReport) error {
-	if !s.filter.Active() || len(todo) == 0 {
+func (s *Syncer) dryRunFilterAndCrossDup(ctx context.Context, src imapx.Conn, destFolder string, unclaimedAdoptable map[string]int, todo []uint32, fr *FolderReport) error {
+	if !s.filter.Active() && s.crossIndex == nil {
+		return nil
+	}
+	if len(todo) == 0 {
 		return nil
 	}
 
-	// The copy path fetches these fields anyway, to digest them. A dry run has
-	// no digests to compute, so it asks only for what the filter reads — which
-	// is nothing at all unless the age bounds are measured from the Date:
-	// header.
 	var fields []string
-	if s.filter.NeedsSentDate() {
+	batchSize := copyChunk
+	if s.crossIndex != nil {
+		fields = ident.FetchFields
+		batchSize = metaBatch
+	} else if s.filter.NeedsSentDate() {
 		fields = []string{"Date"}
 	}
 
-	for chunk := range slices.Chunk(todo, copyChunk) {
+	for chunk := range slices.Chunk(todo, batchSize) {
 		metas, err := src.FetchMeta(ctx, chunk, fields)
 		if err != nil {
 			return fmt.Errorf("fetching message metadata: %w", err)
 		}
 		for _, m := range metas {
-			if !s.filter.Wants(m.Size, ident.SentDate(m.Header), m.InternalDate, s.started) {
+			if s.filter.Active() && !s.filter.Wants(m.Size, ident.SentDate(m.Header), m.InternalDate, s.started) {
 				fr.Copied--
 				fr.Filtered++
+				continue
+			}
+			if s.crossIndex != nil {
+				id := ident.Parse(m.Header)
+				if !id.Weak && unclaimedAdoptable[id.Digest] > 0 {
+					unclaimedAdoptable[id.Digest]--
+					fr.Copied--
+					fr.Adopted++
+					continue
+				}
+				if !s.crossIndex.claimForDryRun(id, destFolder) {
+					fr.Copied--
+					fr.CrossDuplicates++
+				}
 			}
 		}
 	}

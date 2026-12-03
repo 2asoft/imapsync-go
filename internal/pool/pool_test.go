@@ -871,3 +871,41 @@ func TestNewRejectsUnusableOptions(t *testing.T) {
 		t.Error("want a missing Dial rejected")
 	}
 }
+
+func TestInvalidateSelectionForcesReselectOnNextAcquire(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	d := &dialer{}
+	p := newPool(t, 1, d)
+
+	first, err := p.Acquire(context.Background(), "A")
+	if err != nil {
+		t.Fatalf("Acquire(A): %v", err)
+	}
+	fc := first.Conn().(*fakeConn)
+	first.Release(nil)
+
+	raw, err := p.Acquire(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Acquire(\"\"): %v", err)
+	}
+	raw.InvalidateSelection()
+	if _, err := raw.Conn().Select(context.Background(), "B", imapx.SelectOptions{ReadOnly: true}); err != nil {
+		t.Fatalf("Select(B): %v", err)
+	}
+	raw.Release(nil)
+
+	// Act
+	again, err := p.Acquire(context.Background(), "A")
+	if err != nil {
+		t.Fatalf("second Acquire(A): %v", err)
+	}
+	again.Release(nil)
+
+	// Assert
+	selected := fc.selected()
+	if len(selected) != 3 || selected[0] != "A" || selected[1] != "B" || selected[2] != "A" {
+		t.Fatalf("got Select sequence %v, want [A B A]", selected)
+	}
+}
