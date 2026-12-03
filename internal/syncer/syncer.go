@@ -1084,6 +1084,10 @@ type live struct {
 	// returns, and a fetcher that waited for an appender could deadlock the
 	// folder.
 	dupes []dupe
+	// crossDupUIDs records source UIDs skipped because another destination
+	// folder already holds a strong match (6-header digest or X-Imapsync-Go-Id
+	// stamp). Eligible for --delete1 / --delete1-copy-to alongside mirrored UIDs.
+	crossDupUIDs []uint32
 
 	// health is shared with every other folder in the run.
 	health *health
@@ -1173,10 +1177,19 @@ func (l *live) filtered(n int) {
 	l.mu.Unlock()
 }
 
-func (l *live) crossDuplicate(n int) {
+func (l *live) recordCrossDuplicate(uid uint32, deletable bool) {
 	l.mu.Lock()
-	l.report.CrossDuplicates += n
+	l.report.CrossDuplicates++
+	if deletable {
+		l.crossDupUIDs = append(l.crossDupUIDs, uid)
+	}
 	l.mu.Unlock()
+}
+
+func (l *live) crossDuplicateUIDs() []uint32 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.crossDupUIDs)
 }
 
 func (l *live) deletedSource(n int) {
@@ -2578,7 +2591,8 @@ func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *pr
 	if err != nil {
 		return err
 	}
-	if len(mirrors) == 0 || len(p.live) == 0 {
+	crossDups := lv.crossDuplicateUIDs()
+	if (len(mirrors) == 0 && len(crossDups) == 0) || len(p.live) == 0 {
 		return nil
 	}
 
@@ -2602,10 +2616,19 @@ func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *pr
 			uids = append(uids, m.SrcUID)
 		}
 	}
+	for _, uid := range crossDups {
+		if _, alreadyCopied := copiedToTarget[uid]; alreadyCopied {
+			continue
+		}
+		if _, found := slices.BinarySearch(p.live, uid); found {
+			uids = append(uids, uid)
+		}
+	}
 	if len(uids) == 0 {
 		return nil
 	}
 	slices.Sort(uids)
+	uids = slices.Compact(uids)
 
 	lease, err := s.src.Acquire(ctx, pair.Source)
 	if err != nil {
@@ -2967,12 +2990,12 @@ func (s *Syncer) fetchOne(
 
 	var commitCross, releaseCross func()
 	if s.crossIndex != nil {
-		claimed, err := s.crossIndex.claim(ctx, id, p.dst.Name)
+		match, err := s.crossIndex.claim(ctx, id, p.dst.Name)
 		if err != nil {
 			return err
 		}
-		if !claimed {
-			lv.crossDuplicate(1)
+		if match != crossMatchNone {
+			lv.recordCrossDuplicate(meta.UID, match == crossMatchStrong)
 			return nil
 		}
 		var crossOnce sync.Once
@@ -3515,9 +3538,12 @@ func (s *Syncer) dryRunFilterAndCrossDup(ctx context.Context, src imapx.Conn, de
 					kept = append(kept, m.UID)
 					continue
 				}
-				if !s.crossIndex.claimForDryRun(id, destFolder) {
+				if match := s.crossIndex.claimForDryRun(id, destFolder); match != crossMatchNone {
 					fr.Copied--
 					fr.CrossDuplicates++
+					if match == crossMatchStrong {
+						kept = append(kept, m.UID)
+					}
 					continue
 				}
 			}

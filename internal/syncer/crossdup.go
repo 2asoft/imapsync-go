@@ -218,20 +218,41 @@ func (idx *crossIndex) addPermanentLocked(id ident.Identity, folder string) {
 	}
 }
 
-func (idx *crossIndex) permanentOutsideLocked(id ident.Identity, destFolder string) bool {
+// crossMatch classifies how an identity matched a message in another
+// destination folder.
+type crossMatch uint8
+
+const (
+	// crossMatchNone means no other destination folder holds this identity;
+	// the caller now owns the claim.
+	crossMatchNone crossMatch = iota
+	// crossMatchStrong means another destination folder holds a message with
+	// the same 6-header digest or X-Imapsync-Go-Id stamp (same strength as
+	// local adoption, eligible for --delete1 / --delete1-copy-to).
+	crossMatchStrong
+	// crossMatchMessageID means another destination folder matched only by
+	// Message-ID while the digested headers differ; skip copying, but do not
+	// delete or trash the source message.
+	crossMatchMessageID
+)
+
+func (idx *crossIndex) permanentOutsideLocked(id ident.Identity, destFolder string) crossMatch {
 	if id.Weak {
-		return id.Stamp != "" && presentOutside(idx.stamps, id.Stamp, destFolder)
+		if id.Stamp != "" && presentOutside(idx.stamps, id.Stamp, destFolder) {
+			return crossMatchStrong
+		}
+		return crossMatchNone
 	}
 	if presentOutside(idx.digests, id.Digest, destFolder) {
-		return true
+		return crossMatchStrong
 	}
 	if presentOutside(idx.stamps, id.StampValue(), destFolder) {
-		return true
+		return crossMatchStrong
 	}
 	if id.MessageID != "" && presentOutside(idx.messageIDs, id.MessageID, destFolder) {
-		return true
+		return crossMatchMessageID
 	}
-	return false
+	return crossMatchNone
 }
 
 func (idx *crossIndex) inFlightOutsideChanLocked(id ident.Identity, destFolder string) <-chan struct{} {
@@ -257,19 +278,19 @@ func (idx *crossIndex) inFlightOutsideChanLocked(id ident.Identity, destFolder s
 
 // claim atomically checks whether id already exists in another destination
 // folder. If another folder holds an in-flight claim, claim waits for that
-// claim to either commit (returning false) or release (retrying so this worker
-// can take over if the winner vanished or failed). Weak unstamped identities
-// are never skipped or claimed.
-func (idx *crossIndex) claim(ctx context.Context, id ident.Identity, destFolder string) (bool, error) {
+// claim to either commit (returning a non-none crossMatch) or release
+// (retrying so this worker can take over if the winner vanished or failed).
+// Weak unstamped identities are never skipped or claimed.
+func (idx *crossIndex) claim(ctx context.Context, id ident.Identity, destFolder string) (crossMatch, error) {
 	if id.Weak && id.Stamp == "" {
-		return true, nil
+		return crossMatchNone, nil
 	}
 
 	for {
 		idx.mu.Lock()
-		if idx.permanentOutsideLocked(id, destFolder) {
+		if match := idx.permanentOutsideLocked(id, destFolder); match != crossMatchNone {
 			idx.mu.Unlock()
-			return false, nil
+			return match, nil
 		}
 		if waitCh := idx.inFlightOutsideChanLocked(id, destFolder); waitCh != nil {
 			onWait := idx.onWait
@@ -281,7 +302,7 @@ func (idx *crossIndex) claim(ctx context.Context, id ident.Identity, destFolder 
 			case <-waitCh:
 				continue
 			case <-ctx.Done():
-				return false, ctx.Err()
+				return crossMatchNone, ctx.Err()
 			}
 		}
 
@@ -295,7 +316,7 @@ func (idx *crossIndex) claim(ctx context.Context, id ident.Identity, destFolder 
 			}
 		}
 		idx.mu.Unlock()
-		return true, nil
+		return crossMatchNone, nil
 	}
 }
 
@@ -335,19 +356,19 @@ func (idx *crossIndex) releaseLocked(id ident.Identity) {
 // claimForDryRun atomically checks whether id would be skipped as a
 // cross-folder duplicate during a dry run. Callers check unclaimed local
 // adoption first, matching live sync's adoption-before-cross-duplicate order.
-func (idx *crossIndex) claimForDryRun(id ident.Identity, destFolder string) bool {
+func (idx *crossIndex) claimForDryRun(id ident.Identity, destFolder string) crossMatch {
 	if id.Weak && id.Stamp == "" {
-		return true
+		return crossMatchNone
 	}
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	if idx.permanentOutsideLocked(id, destFolder) {
-		return false
+	if match := idx.permanentOutsideLocked(id, destFolder); match != crossMatchNone {
+		return match
 	}
 	idx.addPermanentLocked(id, destFolder)
-	return true
+	return crossMatchNone
 }
 
 // buildCrossIndex opens every selectable destination folder read-only via

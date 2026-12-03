@@ -224,8 +224,9 @@ func TestSkipCrossDuplicatesDryRunRespectsLocalAdoptionForDelete1(t *testing.T) 
 	}
 	msg := []byte("Message-ID: <both@example.test>\r\nDate: Fri, 10 Jan 2025 10:00:00 +0000\r\nFrom: a@example.test\r\nSubject: In both\r\n\r\nbody\r\n")
 	// Two identical source messages, one local copy in dest INBOX and one copy
-	// in dest Archive. Live sync adopts the single INBOX copy (1 eligible for
-	// --delete1) and skips the second as a cross-duplicate.
+	// in dest Archive. Live sync adopts the single INBOX copy and skips the
+	// second as a cross-duplicate; both are confirmed on the destination and
+	// eligible for --delete1.
 	h.src.stuff(t, "INBOX", msg)
 	h.src.stuff(t, "INBOX", msg)
 	h.dst.stuff(t, "INBOX", msg)
@@ -240,8 +241,8 @@ func TestSkipCrossDuplicatesDryRunRespectsLocalAdoptionForDelete1(t *testing.T) 
 
 	// Assert
 	fr := report.Folders[0]
-	if fr.Copied != 0 || fr.Adopted != 1 || fr.CrossDuplicates != 1 || fr.DeletedSource != 1 {
-		t.Fatalf("dry-run got (copied=%d adopted=%d crossDup=%d deletedSource=%d), want (0, 1, 1, 1)",
+	if fr.Copied != 0 || fr.Adopted != 1 || fr.CrossDuplicates != 1 || fr.DeletedSource != 2 {
+		t.Fatalf("dry-run got (copied=%d adopted=%d crossDup=%d deletedSource=%d), want (0, 1, 1, 2)",
 			fr.Copied, fr.Adopted, fr.CrossDuplicates, fr.DeletedSource)
 	}
 }
@@ -274,11 +275,11 @@ func TestSkipCrossDuplicatesDryRunExcludesAlreadyClaimedDestUIDs(t *testing.T) {
 
 	// Assert (dry-run): because INBOX already completed a sync with unchanged
 	// UIDVALIDITY, live sync skips bulk adoption, classifies the new source UID
-	// as a cross-duplicate (via Archive), and deletes only the previously
-	// synced UID. Dry-run must predict the same counts.
+	// as a cross-duplicate (via Archive), and deletes both the previously
+	// synced UID and the cross-duplicate. Dry-run must predict the same counts.
 	dryFR := dryReport.Folders[0]
-	if dryFR.AlreadyDone != 1 || dryFR.Copied != 0 || dryFR.CrossDuplicates != 1 || dryFR.DeletedSource != 1 {
-		t.Fatalf("dry-run got (already=%d copied=%d crossDup=%d deletedSource=%d), want (1, 0, 1, 1)",
+	if dryFR.AlreadyDone != 1 || dryFR.Copied != 0 || dryFR.CrossDuplicates != 1 || dryFR.DeletedSource != 2 {
+		t.Fatalf("dry-run got (already=%d copied=%d crossDup=%d deletedSource=%d), want (1, 0, 1, 2)",
 			dryFR.AlreadyDone, dryFR.Copied, dryFR.CrossDuplicates, dryFR.DeletedSource)
 	}
 
@@ -295,5 +296,158 @@ func TestSkipCrossDuplicatesDryRunExcludesAlreadyClaimedDestUIDs(t *testing.T) {
 		t.Fatalf("live (already=%d copied=%d crossDup=%d deletedSource=%d) != dry-run (%d, %d, %d, %d)",
 			liveFR.AlreadyDone, liveFR.Copied, liveFR.CrossDuplicates, liveFR.DeletedSource,
 			dryFR.AlreadyDone, dryFR.Copied, dryFR.CrossDuplicates, dryFR.DeletedSource)
+	}
+}
+
+func TestSkipCrossDuplicatesDeletesCrossDupsWithDelete1(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: all source messages in "All Mail" already exist in dest Archive,
+	// so mirrors is empty for All Mail -> folder1.
+	h := newHarness(t, rev2Caps())
+	if err := h.src.user.Create("All Mail", nil); err != nil {
+		t.Fatalf("creating src All Mail: %v", err)
+	}
+	if err := h.dst.user.Create("Archive", nil); err != nil {
+		t.Fatalf("creating dst Archive: %v", err)
+	}
+	m1 := []byte("Message-ID: <cd1@example.test>\r\nDate: Mon, 13 Jan 2025 10:00:00 +0000\r\nFrom: a@example.test\r\nSubject: CD 1\r\n\r\nbody1\r\n")
+	m2 := []byte("Message-ID: <cd2@example.test>\r\nDate: Mon, 13 Jan 2025 11:00:00 +0000\r\nFrom: a@example.test\r\nSubject: CD 2\r\n\r\nbody2\r\n")
+	h.src.stuff(t, "All Mail", m1, m2)
+	h.dst.stuff(t, "Archive", m1, m2)
+
+	configure := func(dry bool) func(*syncer.Options) {
+		return func(o *syncer.Options) {
+			o.DryRun = dry
+			o.Delete1 = true
+			o.SkipCrossDuplicates = true
+			o.Folders = folder.Options{
+				Only:           []string{"All Mail"},
+				Mappings:       map[string]string{"All Mail": "folder1"},
+				IncludeVirtual: true,
+			}
+		}
+	}
+
+	// Act
+	dryRep := h.run(t, configure(true))
+	liveRep := h.run(t, configure(false))
+
+	// Assert
+	dryFR := folderReport(t, dryRep, "All Mail")
+	if dryFR.Copied != 0 || dryFR.CrossDuplicates != 2 || dryFR.DeletedSource != 2 {
+		t.Fatalf("dry-run got (copied=%d crossDup=%d deletedSource=%d), want (0, 2, 2)",
+			dryFR.Copied, dryFR.CrossDuplicates, dryFR.DeletedSource)
+	}
+	liveFR := folderReport(t, liveRep, "All Mail")
+	if liveFR.Copied != 0 || liveFR.CrossDuplicates != 2 || liveFR.DeletedSource != 2 {
+		t.Fatalf("live got (copied=%d crossDup=%d deletedSource=%d), want (0, 2, 2)",
+			liveFR.Copied, liveFR.CrossDuplicates, liveFR.DeletedSource)
+	}
+	if got := len(uidsIn(t, h.src, "All Mail")); got != 0 {
+		t.Errorf("source All Mail still holds %d messages, want 0", got)
+	}
+	if got := len(uidsIn(t, h.dst, "Archive")); got != 2 {
+		t.Errorf("dest Archive holds %d messages, want 2", got)
+	}
+}
+
+func TestSkipCrossDuplicatesDelete1CopyToMovesCrossDupsOnce(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newHarness(t, rev2Caps())
+	for _, name := range []string{"All Mail", "Trash"} {
+		if err := h.src.user.Create(name, nil); err != nil {
+			t.Fatalf("creating src %s: %v", name, err)
+		}
+	}
+	if err := h.dst.user.Create("Archive", nil); err != nil {
+		t.Fatalf("creating dst Archive: %v", err)
+	}
+	m1 := []byte("Message-ID: <cdt1@example.test>\r\nDate: Tue, 14 Jan 2025 10:00:00 +0000\r\nFrom: a@example.test\r\nSubject: CDT 1\r\n\r\nbody1\r\n")
+	m2 := []byte("Message-ID: <cdt2@example.test>\r\nDate: Tue, 14 Jan 2025 11:00:00 +0000\r\nFrom: a@example.test\r\nSubject: CDT 2\r\n\r\nbody2\r\n")
+	h.src.stuff(t, "All Mail", m1, m2)
+	h.dst.stuff(t, "Archive", m1, m2)
+
+	configure := func(dry bool) func(*syncer.Options) {
+		return func(o *syncer.Options) {
+			o.DryRun = dry
+			o.Delete1 = true
+			o.Delete1CopyTo = "Trash"
+			o.SkipCrossDuplicates = true
+			o.Folders = folder.Options{
+				Only:           []string{"All Mail"},
+				Mappings:       map[string]string{"All Mail": "folder1"},
+				IncludeVirtual: true,
+			}
+		}
+	}
+
+	// Act: first run (dry + live) copies both cross-dups to Trash;
+	// second run (dry + live) skips them via source_copies history.
+	dry1 := h.run(t, configure(true))
+	live1 := h.run(t, configure(false))
+	dry2 := h.run(t, configure(true))
+	live2 := h.run(t, configure(false))
+
+	// Assert
+	if fr := folderReport(t, dry1, "All Mail"); fr.CrossDuplicates != 2 || fr.DeletedSource != 2 {
+		t.Fatalf("dry1 got (crossDup=%d deletedSource=%d), want (2, 2)", fr.CrossDuplicates, fr.DeletedSource)
+	}
+	if fr := folderReport(t, live1, "All Mail"); fr.CrossDuplicates != 2 || fr.DeletedSource != 2 {
+		t.Fatalf("live1 got (crossDup=%d deletedSource=%d), want (2, 2)", fr.CrossDuplicates, fr.DeletedSource)
+	}
+	if fr := folderReport(t, dry2, "All Mail"); fr.CrossDuplicates != 2 || fr.DeletedSource != 0 {
+		t.Fatalf("dry2 got (crossDup=%d deletedSource=%d), want (2, 0)", fr.CrossDuplicates, fr.DeletedSource)
+	}
+	if fr := folderReport(t, live2, "All Mail"); fr.CrossDuplicates != 2 || fr.DeletedSource != 0 {
+		t.Fatalf("live2 got (crossDup=%d deletedSource=%d), want (2, 0)", fr.CrossDuplicates, fr.DeletedSource)
+	}
+	if got := len(uidsIn(t, h.src, "Trash")); got != 2 {
+		t.Errorf("source Trash holds %d messages after two runs, want 2", got)
+	}
+}
+
+func TestDelete1KeepsDistinctMessageWithReusedMessageID(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: source INBOX and dest Archive share a Message-ID but have
+	// different subjects (different 6-header digests).
+	h := newHarness(t, rev2Caps())
+	if err := h.dst.user.Create("Archive", nil); err != nil {
+		t.Fatalf("creating dst Archive: %v", err)
+	}
+	const msgID = "reused@example.test"
+	source := testMessage("Revised invoice", msgID)
+	archive := testMessage("Original invoice", msgID)
+	h.src.stuff(t, "INBOX", source)
+	h.dst.stuff(t, "Archive", archive)
+
+	configure := func(dry bool) func(*syncer.Options) {
+		return func(o *syncer.Options) {
+			o.DryRun = dry
+			o.Delete1 = true
+			o.SkipCrossDuplicates = true
+			o.Folders = folder.Options{Only: []string{"INBOX"}}
+		}
+	}
+
+	// Act
+	dryRep := h.run(t, configure(true))
+	liveRep := h.run(t, configure(false))
+
+	// Assert: skipped as cross-duplicate, but NOT deleted from source because
+	// the match was by Message-ID alone rather than digest or stamp.
+	if fr := folderReport(t, dryRep, "INBOX"); fr.Copied != 0 || fr.CrossDuplicates != 1 || fr.DeletedSource != 0 {
+		t.Fatalf("dry-run got (copied=%d crossDup=%d deletedSource=%d), want (0, 1, 0)",
+			fr.Copied, fr.CrossDuplicates, fr.DeletedSource)
+	}
+	if fr := folderReport(t, liveRep, "INBOX"); fr.Copied != 0 || fr.CrossDuplicates != 1 || fr.DeletedSource != 0 {
+		t.Fatalf("live got (copied=%d crossDup=%d deletedSource=%d), want (0, 1, 0)",
+			fr.Copied, fr.CrossDuplicates, fr.DeletedSource)
+	}
+	if got := h.src.contents(t, "INBOX"); len(got) != 1 || got[0] != string(source) {
+		t.Fatalf("source INBOX lost distinct message with reused Message-ID: got %d messages", len(got))
 	}
 }
