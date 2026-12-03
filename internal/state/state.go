@@ -114,6 +114,17 @@ CREATE TABLE IF NOT EXISTS messages (
   PRIMARY KEY (folder_id, src_uidvalidity, src_uid)
 ) WITHOUT ROWID;
 
+-- Source-side copy history for --delete1-copy-to. Keyed by source folder,
+-- source UIDVALIDITY, source UID, and target mailbox so alternating targets
+-- and destination UIDVALIDITY renumbering never erase prior source copies.
+CREATE TABLE IF NOT EXISTS source_copies (
+  folder_id        INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+  src_uidvalidity  INTEGER NOT NULL,
+  src_uid          INTEGER NOT NULL,
+  target           TEXT    NOT NULL,
+  PRIMARY KEY (folder_id, src_uidvalidity, src_uid, target)
+) WITHOUT ROWID;
+
 -- Recovery scans by state within a folder, and adoption looks messages up by
 -- digest without knowing their source UID.
 CREATE INDEX IF NOT EXISTS messages_by_state ON messages (folder_id, state);
@@ -278,8 +289,8 @@ func (d *DB) FenceUIDValidity(ctx context.Context, folderID int64, srcUIDValidit
 
 	// A zero stored value means this folder has never been synchronised, which
 	// is not an invalidation.
-	changed := (storedSrc != 0 && storedSrc != srcUIDValidity) ||
-		(storedDst != 0 && storedDst != dstUIDValidity)
+	srcChanged := storedSrc != 0 && storedSrc != srcUIDValidity
+	changed := srcChanged || (storedDst != 0 && storedDst != dstUIDValidity)
 
 	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -290,6 +301,13 @@ func (d *DB) FenceUIDValidity(ctx context.Context, folderID int64, srcUIDValidit
 	if changed {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE folder_id = ?`, folderID); err != nil {
 			return false, fmt.Errorf("invalidating folder %d: %w", folderID, err)
+		}
+		// Only source renumbering invalidates source UIDs; a destination
+		// renumbering leaves prior --delete1-copy-to records valid.
+		if srcChanged {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM source_copies WHERE folder_id = ?`, folderID); err != nil {
+				return false, fmt.Errorf("invalidating folder %d source copies: %w", folderID, err)
+			}
 		}
 		// The watermark goes with them. Modification sequences are only
 		// comparable within one UIDVALIDITY, and a renumbered mailbox can come
@@ -760,6 +778,70 @@ func (d *DB) ForgetMessages(ctx context.Context, folderID int64, srcUIDValidity 
 		}
 	}
 	return tx.Commit()
+}
+
+func canonicalTarget(name string) string {
+	if strings.EqualFold(name, "INBOX") {
+		return "INBOX"
+	}
+	return name
+}
+
+// RecordSourceCopied records that srcUIDs were copied to target on the source
+// (--delete1-copy-to), so later runs do not copy them to the same target again.
+func (d *DB) RecordSourceCopied(ctx context.Context, folderID int64, srcUIDValidity uint32, srcUIDs []uint32, target string) error {
+	if len(srcUIDs) == 0 {
+		return nil
+	}
+	target = canonicalTarget(target)
+
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("beginning source-copy record: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT OR IGNORE INTO source_copies (folder_id, src_uidvalidity, src_uid, target) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		return fmt.Errorf("preparing source-copy record: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, uid := range srcUIDs {
+		if _, err := stmt.ExecContext(ctx, folderID, srcUIDValidity, uid, target); err != nil {
+			return fmt.Errorf("recording source copy for message %d: %w", uid, err)
+		}
+	}
+	return tx.Commit()
+}
+
+// SourceCopiedUIDs returns the source UIDs already recorded as copied to
+// target (--delete1-copy-to) in this folder and source UIDVALIDITY.
+func (d *DB) SourceCopiedUIDs(ctx context.Context, folderID int64, srcUIDValidity uint32, target string) (map[uint32]struct{}, error) {
+	target = canonicalTarget(target)
+	const query = `
+SELECT src_uid FROM source_copies
+WHERE folder_id = ? AND src_uidvalidity = ? AND target = ?`
+
+	rows, err := d.db.QueryContext(ctx, query, folderID, srcUIDValidity, target)
+	if err != nil {
+		return nil, fmt.Errorf("reading source-copied UIDs for folder %d: %w", folderID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[uint32]struct{})
+	for rows.Next() {
+		var uid uint32
+		if err := rows.Scan(&uid); err != nil {
+			return nil, fmt.Errorf("reading source-copied UIDs for folder %d: %w", folderID, err)
+		}
+		out[uid] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading source-copied UIDs for folder %d: %w", folderID, err)
+	}
+	return out, nil
 }
 
 // escapeDSNPath hides from SQLite's URI parser the three characters that mean

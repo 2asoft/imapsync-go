@@ -215,3 +215,61 @@ func TestDelete1FromTheCommandLine(t *testing.T) {
 		t.Errorf("report missing source deletion summary:\n%s", out)
 	}
 }
+
+func TestDelete1CopyToFromTheCommandLine(t *testing.T) {
+	// Arrange
+	srcAddr, srcUser, _ := startCountedAccount(t)
+	dstAddr, dstUser, _ := startCountedAccount(t)
+	if err := srcUser.Create("Trash", nil); err != nil {
+		t.Fatalf("creating source Trash: %v", err)
+	}
+	for i := range 3 {
+		body := cliMessage(fmt.Sprintf("copy-to-%03d", i), fmt.Sprintf("ct-%d@example.test", i))
+		if _, err := srcUser.Append("INBOX", bytes.NewReader(body), &imap.AppendOptions{}); err != nil {
+			t.Fatalf("seeding: %v", err)
+		}
+	}
+	t.Setenv("TEST_IMAP_PASSWORD", cliPassword)
+	statePath := filepath.Join(t.TempDir(), "state.db")
+
+	// Act
+	dryOut := runCLI(t, []string{
+		"sync",
+		"--source-url", "imap+insecure://" + cliUser + "@" + srcAddr,
+		"--source-password-env", "TEST_IMAP_PASSWORD",
+		"--dest-url", "imap+insecure://" + cliUser + "@" + dstAddr,
+		"--dest-password-env", "TEST_IMAP_PASSWORD",
+		"--state", statePath,
+		"--folder", "INBOX",
+		"--delete1",
+		"--delete1-copy-to", "Trash",
+		"--dry-run",
+		"--log-level", "error",
+	})
+	out := runCLI(t, []string{
+		"sync",
+		"--source-url", "imap+insecure://" + cliUser + "@" + srcAddr,
+		"--source-password-env", "TEST_IMAP_PASSWORD",
+		"--dest-url", "imap+insecure://" + cliUser + "@" + dstAddr,
+		"--dest-password-env", "TEST_IMAP_PASSWORD",
+		"--state", statePath,
+		"--folder", "INBOX",
+		"--delete1",
+		"--delete1-copy-to", "Trash",
+		"--log-level", "error",
+	})
+
+	// Assert
+	if !strings.Contains(dryOut, "TO COPY1") || !strings.Contains(dryOut, `3 to copy to source "Trash"`) {
+		t.Errorf("dry-run report missing copy-to-source summary:\n%s", dryOut)
+	}
+	if got := countOn(t, dstUser, "INBOX"); got != 3 {
+		t.Errorf("destination INBOX holds %d messages, want 3:\n%s", got, out)
+	}
+	if got := countOn(t, srcUser, "Trash"); got != 3 {
+		t.Errorf("source Trash holds %d messages, want 3:\n%s", got, out)
+	}
+	if !strings.Contains(out, "COPIED1") || !strings.Contains(out, `3 copied to source "Trash"`) {
+		t.Errorf("report missing copy-to-source summary:\n%s", out)
+	}
+}

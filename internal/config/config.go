@@ -67,13 +67,14 @@ type Config struct {
 
 // Pair describes a single source-to-destination synchronisation.
 type Pair struct {
-	Name        string      `yaml:"name"`
-	Source      Endpoint    `yaml:"source"`
-	Dest        Endpoint    `yaml:"dest"`
-	Concurrency Concurrency `yaml:"concurrency"`
-	Folders     Folders     `yaml:"folders"`
-	Delete1     bool        `yaml:"delete1"`
-	Delete2     bool        `yaml:"delete2"`
+	Name          string      `yaml:"name"`
+	Source        Endpoint    `yaml:"source"`
+	Dest          Endpoint    `yaml:"dest"`
+	Concurrency   Concurrency `yaml:"concurrency"`
+	Folders       Folders     `yaml:"folders"`
+	Delete1       bool        `yaml:"delete1"`
+	Delete1CopyTo string      `yaml:"delete1_copy_to"`
+	Delete2       bool        `yaml:"delete2"`
 }
 
 // Endpoint is one side of a pair.
@@ -675,6 +676,9 @@ func (c *Config) Validate() error {
 		// exactly as written.
 		if p.Concurrency.MaxMessagesPerSecond < 0 {
 			return fmt.Errorf("pair %q: max_messages_per_second is negative", p.Name)
+		}
+		if p.Delete1CopyTo != "" && !p.Delete1 {
+			return fmt.Errorf("pair %q: delete1_copy_to requires delete1", p.Name)
 		}
 		if p.Delete1 && p.Delete2 {
 			return fmt.Errorf("pair %q: delete1 and delete2 cannot both be enabled", p.Name)

@@ -116,6 +116,8 @@ func (f *fakeConn) StoreFlags(context.Context, uint32, []string) error { return 
 
 func (f *fakeConn) DeleteMessages(context.Context, []uint32) error { return nil }
 
+func (f *fakeConn) CopyMessages(context.Context, []uint32, string) error { return nil }
+
 // dialer hands out fakeConns and counts how many it was asked for.
 type dialer struct {
 	mu     sync.Mutex

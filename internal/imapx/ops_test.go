@@ -735,6 +735,85 @@ func TestDeleteMessagesOfNothingTouchesNothing(t *testing.T) {
 	}
 }
 
+func TestCopyMessagesCopiesOnlyNamedUIDs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	ctx := context.Background()
+	addr, _ := startMemServer(t, rev2Caps())
+	conn := dialMem(t, addr)
+	if err := conn.CreateFolder(ctx, "Trash"); err != nil {
+		t.Fatalf("CreateFolder(Trash) error = %v", err)
+	}
+	if _, err := conn.Select(ctx, "INBOX", imapx.SelectOptions{}); err != nil {
+		t.Fatalf("Select(INBOX) error = %v", err)
+	}
+	kept := appendTo(t, conn, "stay in inbox")
+	copied := appendTo(t, conn, "copy to trash")
+	if _, err := conn.Select(ctx, "INBOX", imapx.SelectOptions{}); err != nil {
+		t.Fatalf("re-Select(INBOX) error = %v", err)
+	}
+
+	// Act
+	err := conn.CopyMessages(ctx, []uint32{copied}, "Trash")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("CopyMessages() error = %v", err)
+	}
+	inboxUIDs, err := conn.AllUIDs(ctx)
+	if err != nil {
+		t.Fatalf("AllUIDs(INBOX) error = %v", err)
+	}
+	if !slices.Contains(inboxUIDs, kept) || !slices.Contains(inboxUIDs, copied) {
+		t.Errorf("INBOX UIDs = %v, want both %d and %d", inboxUIDs, kept, copied)
+	}
+	if _, err := conn.Select(ctx, "Trash", imapx.SelectOptions{ReadOnly: true}); err != nil {
+		t.Fatalf("Select(Trash) error = %v", err)
+	}
+	trashUIDs, err := conn.AllUIDs(ctx)
+	if err != nil {
+		t.Fatalf("AllUIDs(Trash) error = %v", err)
+	}
+	if len(trashUIDs) != 1 {
+		t.Fatalf("Trash has %d messages, want 1", len(trashUIDs))
+	}
+}
+
+func TestCopyMessagesOfNothingTouchesNothing(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	ctx := context.Background()
+	addr, _ := startMemServer(t, rev2Caps())
+	conn := dialMem(t, addr)
+	if err := conn.CreateFolder(ctx, "Trash"); err != nil {
+		t.Fatalf("CreateFolder(Trash) error = %v", err)
+	}
+	if _, err := conn.Select(ctx, "INBOX", imapx.SelectOptions{}); err != nil {
+		t.Fatalf("Select(INBOX) error = %v", err)
+	}
+	appendTo(t, conn, "bystander")
+
+	// Act
+	err := conn.CopyMessages(ctx, nil, "Trash")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("CopyMessages(nil) error = %v", err)
+	}
+	if _, err := conn.Select(ctx, "Trash", imapx.SelectOptions{ReadOnly: true}); err != nil {
+		t.Fatalf("Select(Trash) error = %v", err)
+	}
+	trashUIDs, err := conn.AllUIDs(ctx)
+	if err != nil {
+		t.Fatalf("AllUIDs(Trash) error = %v", err)
+	}
+	if len(trashUIDs) != 0 {
+		t.Errorf("Trash has %d messages, want 0", len(trashUIDs))
+	}
+}
+
 // startStallingServer accepts LOGIN and then stops replying to all subsequent
 // commands until the client disconnects or the test ends.
 func startStallingServer(t *testing.T) config.Address {

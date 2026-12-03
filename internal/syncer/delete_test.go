@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/hilli/imapsync-go/internal/folder"
 	"github.com/hilli/imapsync-go/internal/imapx"
 	"github.com/hilli/imapsync-go/internal/selection"
 	"github.com/hilli/imapsync-go/internal/syncer"
@@ -932,5 +933,271 @@ func TestDelete1RespectsFilterOnPreviouslyCopiedMessages(t *testing.T) {
 	src := subjectsIn(t, h.src, "INBOX")
 	if !src[subject] {
 		t.Errorf("filtered message %q was deleted from source; holds %v", subject, src)
+	}
+}
+
+func TestDelete1CopyToCopiesInsteadOfExpunging(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: source refuses DeleteMessages (like Proton Mail Bridge All Mail),
+	// and has both INBOX and Trash.
+	h := newDeleteHarness(t)
+	if err := h.src.user.Create("Trash", nil); err != nil {
+		t.Fatalf("creating source Trash: %v", err)
+	}
+	inboxSubjects := fill(t, h.src, "INBOX", 3)
+	trashSubject := fill(t, h.src, "Trash", 1)[0]
+	refuseExpunge := func(c imapx.Conn) imapx.Conn { return cannotExpunge{Conn: c} }
+
+	// Act
+	rep, err := syncFlaky(t, h, 1, 1, syncer.Options{
+		Delete1:       true,
+		Delete1CopyTo: "Trash",
+	}, refuseExpunge, nil)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("sync with Delete1CopyTo: %v", err)
+	}
+	inboxFR := folderReport(t, rep, "INBOX")
+	if inboxFR.Err != nil {
+		t.Fatalf("INBOX error = %v", inboxFR.Err)
+	}
+	if inboxFR.Copied != 3 || inboxFR.DeletedSource != 3 {
+		t.Errorf("INBOX copied=%d deletedSource=%d, want 3 and 3", inboxFR.Copied, inboxFR.DeletedSource)
+	}
+	trashFR := folderReport(t, rep, "Trash")
+	if trashFR.Err != nil {
+		t.Fatalf("Trash error = %v", trashFR.Err)
+	}
+	if trashFR.DeletedSource != 0 {
+		t.Errorf("Trash deletedSource=%d, want 0 (must not copy onto itself)", trashFR.DeletedSource)
+	}
+	srcTrash := subjectsIn(t, h.src, "Trash")
+	if len(srcTrash) != 4 {
+		t.Errorf("source Trash has %d messages (%v), want 4 (1 original + 3 copied from INBOX)", len(srcTrash), srcTrash)
+	}
+	if !srcTrash[trashSubject] {
+		t.Errorf("source Trash missing original %q", trashSubject)
+	}
+	for _, subj := range inboxSubjects {
+		if !srcTrash[subj] {
+			t.Errorf("source Trash missing copied %q", subj)
+		}
+	}
+}
+
+func TestDelete1CopyToRequiresDelete1(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newDeleteHarness(t)
+	fill(t, h.src, "INBOX", 1)
+
+	// Act
+	_, err := syncFlaky(t, h, 1, 1, syncer.Options{Delete1CopyTo: "Trash"}, nil, nil)
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when Delete1CopyTo is set without Delete1, got nil")
+	}
+}
+
+func TestDelete1CopyToDryRunSkipsTargetFolder(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newDeleteHarness(t)
+	if err := h.src.user.Create("Trash", nil); err != nil {
+		t.Fatalf("creating source Trash: %v", err)
+	}
+	fill(t, h.src, "INBOX", 3)
+	fill(t, h.src, "Trash", 1)
+
+	// Act
+	rep, err := syncFlaky(t, h, 1, 1, syncer.Options{
+		Delete1:       true,
+		Delete1CopyTo: "Trash",
+		DryRun:        true,
+	}, nil, nil)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("dry run with Delete1CopyTo: %v", err)
+	}
+	if got := folderReport(t, rep, "INBOX").DeletedSource; got != 3 {
+		t.Errorf("INBOX dry run deletedSource=%d, want 3", got)
+	}
+	if got := folderReport(t, rep, "Trash").DeletedSource; got != 0 {
+		t.Errorf("Trash dry run deletedSource=%d, want 0", got)
+	}
+	if got := len(uidsIn(t, h.src, "Trash")); got != 1 {
+		t.Errorf("dry run modified source Trash: got %d messages, want 1", got)
+	}
+}
+
+func TestDelete1CopyToSecondRunDoesNotRecopy(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newDeleteHarness(t)
+	if err := h.src.user.Create("Trash", nil); err != nil {
+		t.Fatalf("creating source Trash: %v", err)
+	}
+	fill(t, h.src, "INBOX", 3)
+	opts := syncer.Options{Delete1: true, Delete1CopyTo: "Trash"}
+	if _, err := syncFlaky(t, h, 1, 1, opts, nil, nil); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+
+	// Act: dry-run and live second run against the same target must skip
+	// already-copied UIDs.
+	dryOpts := opts
+	dryOpts.DryRun = true
+	dryRep, err := syncFlaky(t, h, 1, 1, dryOpts, nil, nil)
+	if err != nil {
+		t.Fatalf("second dry run: %v", err)
+	}
+	rep, err := syncFlaky(t, h, 1, 1, opts, nil, nil)
+	if err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+
+	// Assert
+	if got := folderReport(t, dryRep, "INBOX").DeletedSource; got != 0 {
+		t.Errorf("second dry run INBOX DeletedSource = %d, want 0", got)
+	}
+	if got := folderReport(t, rep, "INBOX").DeletedSource; got != 0 {
+		t.Errorf("second run INBOX DeletedSource = %d, want 0", got)
+	}
+	if got := len(uidsIn(t, h.src, "Trash")); got != 3 {
+		t.Errorf("source Trash holds %d messages after two runs, want 3", got)
+	}
+}
+
+func TestDelete1CopyToTargetHistoryPreservesEarlierTargets(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newDeleteHarness(t)
+	for _, name := range []string{"Trash", "Archive"} {
+		if err := h.src.user.Create(name, nil); err != nil {
+			t.Fatalf("creating source %s: %v", name, err)
+		}
+	}
+	fill(t, h.src, "INBOX", 2)
+	folders := folder.Options{Only: []string{"INBOX"}}
+
+	// Act: Trash -> Archive -> Trash (dry-run + live) must not copy to Trash a second time.
+	if _, err := syncFlaky(t, h, 1, 1, syncer.Options{Folders: folders, Delete1: true, Delete1CopyTo: "Trash"}, nil, nil); err != nil {
+		t.Fatalf("run 1 (Trash): %v", err)
+	}
+	if _, err := syncFlaky(t, h, 1, 1, syncer.Options{Folders: folders, Delete1: true, Delete1CopyTo: "Archive"}, nil, nil); err != nil {
+		t.Fatalf("run 2 (Archive): %v", err)
+	}
+	dryRep, err := syncFlaky(t, h, 1, 1, syncer.Options{Folders: folders, Delete1: true, Delete1CopyTo: "Trash", DryRun: true}, nil, nil)
+	if err != nil {
+		t.Fatalf("run 3 dry-run (Trash): %v", err)
+	}
+	rep, err := syncFlaky(t, h, 1, 1, syncer.Options{Folders: folders, Delete1: true, Delete1CopyTo: "Trash"}, nil, nil)
+	if err != nil {
+		t.Fatalf("run 3 live (Trash): %v", err)
+	}
+
+	// Assert
+	if got := folderReport(t, dryRep, "INBOX").DeletedSource; got != 0 {
+		t.Errorf("run 3 dry-run DeletedSource = %d, want 0", got)
+	}
+	if got := folderReport(t, rep, "INBOX").DeletedSource; got != 0 {
+		t.Errorf("run 3 live DeletedSource = %d, want 0", got)
+	}
+	if got := len(uidsIn(t, h.src, "Trash")); got != 2 {
+		t.Errorf("source Trash holds %d messages, want 2", got)
+	}
+	if got := len(uidsIn(t, h.src, "Archive")); got != 2 {
+		t.Errorf("source Archive holds %d messages, want 2", got)
+	}
+}
+
+func TestDelete1CopyToSurvivesDestRenumbering(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newDeleteHarness(t)
+	for _, name := range []string{"Trash", "Archive"} {
+		if err := h.src.user.Create(name, nil); err != nil {
+			t.Fatalf("creating source %s: %v", name, err)
+		}
+	}
+	fill(t, h.src, "Archive", 3)
+	opts := syncer.Options{Delete1: true, Delete1CopyTo: "Trash"}
+	if _, err := syncFlaky(t, h, 1, 1, opts, nil, nil); err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	// Delete and recreate destination Archive to change destination UIDVALIDITY.
+	if err := h.dst.user.Delete("Archive"); err != nil {
+		t.Fatalf("deleting dst Archive: %v", err)
+	}
+	if err := h.dst.user.Create("Archive", nil); err != nil {
+		t.Fatalf("recreating dst Archive: %v", err)
+	}
+
+	// Act: dry-run and live re-copy to destination Archive without re-copying to source Trash.
+	dryOpts := opts
+	dryOpts.DryRun = true
+	dryRep, err := syncFlaky(t, h, 1, 1, dryOpts, nil, nil)
+	if err != nil {
+		t.Fatalf("run 2 dry-run: %v", err)
+	}
+	rep, err := syncFlaky(t, h, 1, 1, opts, nil, nil)
+	if err != nil {
+		t.Fatalf("run 2 live: %v", err)
+	}
+
+	// Assert
+	if fr := folderReport(t, dryRep, "Archive"); fr.DeletedSource != 0 {
+		t.Errorf("run 2 dry-run Archive deletedSource=%d, want 0", fr.DeletedSource)
+	}
+	if fr := folderReport(t, rep, "Archive"); fr.Copied != 3 || fr.DeletedSource != 0 {
+		t.Errorf("run 2 live Archive copied=%d deletedSource=%d, want 3 and 0", fr.Copied, fr.DeletedSource)
+	}
+	if got := len(uidsIn(t, h.src, "Trash")); got != 3 {
+		t.Errorf("source Trash holds %d messages after destination renumbering, want 3", got)
+	}
+}
+
+func TestDelete1CopyToCanonicalizesInboxCase(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	h := newDeleteHarness(t)
+	if err := h.src.user.Create("Archive", nil); err != nil {
+		t.Fatalf("creating source Archive: %v", err)
+	}
+	fill(t, h.src, "Archive", 1)
+	folders := folder.Options{Only: []string{"Archive"}}
+	if _, err := syncFlaky(t, h, 1, 1, syncer.Options{Folders: folders, Delete1: true, Delete1CopyTo: "INBOX"}, nil, nil); err != nil {
+		t.Fatalf("run 1 (INBOX): %v", err)
+	}
+
+	// Act: second run targeting "inbox" must recognize prior copy to "INBOX".
+	dryRep, err := syncFlaky(t, h, 1, 1, syncer.Options{Folders: folders, Delete1: true, Delete1CopyTo: "inbox", DryRun: true}, nil, nil)
+	if err != nil {
+		t.Fatalf("run 2 dry-run (inbox): %v", err)
+	}
+	rep, err := syncFlaky(t, h, 1, 1, syncer.Options{Folders: folders, Delete1: true, Delete1CopyTo: "inbox"}, nil, nil)
+	if err != nil {
+		t.Fatalf("run 2 live (inbox): %v", err)
+	}
+
+	// Assert
+	if got := folderReport(t, dryRep, "Archive").DeletedSource; got != 0 {
+		t.Errorf("run 2 dry-run DeletedSource = %d, want 0", got)
+	}
+	if got := folderReport(t, rep, "Archive").DeletedSource; got != 0 {
+		t.Errorf("run 2 live DeletedSource = %d, want 0", got)
+	}
+	if got := len(uidsIn(t, h.src, "INBOX")); got != 1 {
+		t.Errorf("source INBOX holds %d messages, want 1", got)
 	}
 }

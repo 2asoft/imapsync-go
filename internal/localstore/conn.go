@@ -346,6 +346,47 @@ func (c *Conn) DeleteMessages(ctx context.Context, uids []uint32) error {
 	return nil
 }
 
+// CopyMessages copies the named messages from the selected folder to destMailbox.
+func (c *Conn) CopyMessages(ctx context.Context, uids []uint32, destMailbox string) error {
+	if c.sel == nil {
+		return ErrNoMailbox
+	}
+	if c.store.readOnly {
+		return ErrReadOnly
+	}
+	if len(uids) == 0 {
+		return nil
+	}
+	if destMailbox == "" {
+		return errors.New("copying messages: destination mailbox is empty")
+	}
+
+	records, err := c.sel.records(ctx, uids)
+	if err != nil {
+		return fmt.Errorf("reading source metadata for copy: %w", err)
+	}
+	for _, r := range records {
+		f, err := os.Open(c.sel.path(r.uid))
+		if err != nil {
+			return fmt.Errorf("opening message %d for copy: %w", r.uid, err)
+		}
+		_, appendErr := c.Append(ctx, destMailbox, imapx.AppendMessage{
+			Flags:        r.flags,
+			InternalDate: r.date,
+			Size:         r.size,
+			Body:         f,
+		})
+		closeErr := f.Close()
+		if appendErr != nil {
+			return fmt.Errorf("copying message %d to %q: %w", r.uid, destMailbox, appendErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("closing message %d after copy: %w", r.uid, closeErr)
+		}
+	}
+	return nil
+}
+
 // Logout is a no-op: there is no session to end.
 func (c *Conn) Logout(context.Context) error { return nil }
 

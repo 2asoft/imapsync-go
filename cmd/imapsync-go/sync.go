@@ -99,12 +99,13 @@ type syncFlags struct {
 	// not given has no opinion, and the config file's answer stands; a flag
 	// that was given overrides it. Without this the flag defaults would be
 	// indistinguishable from a deliberate 4, and the config could never win.
-	srcConnsSet    bool
-	dstConnsSet    bool
-	memoryLimitSet bool
-	delete1Set     bool
-	delete2Set     bool
-	automapSet     bool
+	srcConnsSet      bool
+	dstConnsSet      bool
+	memoryLimitSet   bool
+	delete1Set       bool
+	delete1CopyToSet bool
+	delete2Set       bool
+	automapSet       bool
 
 	maxBytesPerSecondSet    bool
 	maxMessagesPerSecondSet bool
@@ -121,6 +122,7 @@ type syncFlags struct {
 	subscribe            bool
 
 	delete1       bool
+	delete1CopyTo string
 	delete2       bool
 	deleteCeiling float64
 	force         bool
@@ -160,6 +162,7 @@ watch for authentication failures.`,
 			f.maxBytesPerSecondSet = cmd.Flags().Changed("max-bytes-per-second")
 			f.maxMessagesPerSecondSet = cmd.Flags().Changed("max-messages-per-second")
 			f.delete1Set = cmd.Flags().Changed("delete1")
+			f.delete1CopyToSet = cmd.Flags().Changed("delete1-copy-to")
 			f.delete2Set = cmd.Flags().Changed("delete2")
 			f.delete2DuplicatesSet = cmd.Flags().Changed("delete2duplicates")
 			f.automapSet = cmd.Flags().Changed("automap")
@@ -231,7 +234,8 @@ watch for authentication failures.`,
 	cmd.Flags().BoolVar(&f.skipCrossDuplicates, "skip-cross-duplicates", false, "skip copying source messages that already exist in another destination folder")
 	cmd.Flags().BoolVar(&f.delete2Duplicates, "delete2duplicates", false, "remove messages the destination holds more than once, keeping one (implied by --delete2; give --delete2duplicates=false to decline)")
 	cmd.Flags().BoolVar(&f.subscribe, "subscribe", true, "subscribe to destination folders as they are created, so clients show them")
-	cmd.Flags().BoolVar(&f.delete1, "delete1", false, "delete source messages after they are confirmed present on the destination (requires UIDPLUS on the source)")
+	cmd.Flags().BoolVar(&f.delete1, "delete1", false, "delete source messages after they are confirmed present on the destination (requires UIDPLUS on the source unless --delete1-copy-to is set)")
+	cmd.Flags().StringVar(&f.delete1CopyTo, "delete1-copy-to", "", "with --delete1, copy confirmed source messages to this source folder via UID COPY instead of expunging them")
 	cmd.Flags().BoolVar(&f.delete2, "delete2", false, "delete destination messages whose source counterpart is gone")
 	cmd.Flags().Float64Var(&f.deleteCeiling, "delete2-ceiling", 0.10, "refuse to delete more than this fraction of a folder's copied messages in one run")
 	cmd.Flags().BoolVar(&f.force, "force", false, "carry out deletions the ceiling would otherwise refuse")
@@ -329,6 +333,7 @@ func runSync(ctx context.Context, out io.Writer, f syncFlags) error {
 	}
 
 	dedupOn, dedupOff := f.duplicateRemoval()
+	delete1 := resolveDelete1(f, pair)
 
 	started := time.Now()
 	report, err := syncer.New(srcPool, dstPool, db, bytesInFlight, syncer.Options{
@@ -346,7 +351,8 @@ func runSync(ctx context.Context, out io.Writer, f syncFlags) error {
 		Delete2Duplicates:   dedupOn,
 		NoDelete2Duplicates: dedupOff,
 		NoSubscribe:         !f.subscribe,
-		Delete1:             resolveDelete1(f, pair),
+		Delete1:             delete1,
+		Delete1CopyTo:       resolveDelete1CopyTo(f, pair, delete1),
 		Delete2:             resolveDelete2(f, pair),
 		DeleteCeiling:       f.deleteCeiling,
 		Force:               f.force,
@@ -426,9 +432,16 @@ func writeFolderTable(p *printer, report syncer.Report, dryRun bool) {
 	deletedSrc := report.DeletedSource()
 	srcRemovals := ""
 	if deletedSrc > 0 {
-		srcRemovals = "\tDELETED1"
-		if dryRun {
-			srcRemovals = "\tTO DELETE1"
+		if report.Delete1CopyTo != "" {
+			srcRemovals = "\tCOPIED1"
+			if dryRun {
+				srcRemovals = "\tTO COPY1"
+			}
+		} else {
+			srcRemovals = "\tDELETED1"
+			if dryRun {
+				srcRemovals = "\tTO DELETE1"
+			}
 		}
 	}
 	// Likewise deletion: the column appears when the run was allowed to delete,
@@ -627,6 +640,21 @@ func resolveDelete1(f syncFlags, pair config.Pair) bool {
 		return f.delete1
 	}
 	return pair.Delete1
+}
+
+// resolveDelete1CopyTo resolves --delete1-copy-to against the pair config.
+// When --delete1=false disables config's delete1, config's delete1_copy_to is
+// cleared so the override does not trip the "requires --delete1" check; an
+// explicit --delete1-copy-to flag without --delete1 is passed through so
+// syncer.Run rejects it.
+func resolveDelete1CopyTo(f syncFlags, pair config.Pair, delete1 bool) string {
+	if f.delete1CopyToSet {
+		return f.delete1CopyTo
+	}
+	if !delete1 {
+		return ""
+	}
+	return pair.Delete1CopyTo
 }
 
 // resolveDelete2 decides whether this run may delete destination messages.
@@ -1472,9 +1500,16 @@ func writeSyncReport(out io.Writer, report syncer.Report, elapsed time.Duration,
 		goneWord += fmt.Sprintf("%d cross-duplicates skipped, ", crossDups)
 	}
 	if deletedSrc := report.DeletedSource(); deletedSrc > 0 {
-		verb := "deleted from source"
-		if dryRun {
+		var verb string
+		switch {
+		case report.Delete1CopyTo != "" && dryRun:
+			verb = fmt.Sprintf("to copy to source %q", report.Delete1CopyTo)
+		case report.Delete1CopyTo != "":
+			verb = fmt.Sprintf("copied to source %q", report.Delete1CopyTo)
+		case dryRun:
 			verb = "to delete from source"
+		default:
+			verb = "deleted from source"
 		}
 		goneWord += fmt.Sprintf("%d %s, ", deletedSrc, verb)
 	}

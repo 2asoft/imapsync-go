@@ -203,6 +203,12 @@ type Options struct {
 	// Cannot be combined with Delete2.
 	Delete1 bool
 
+	// Delete1CopyTo, when non-empty, changes Delete1 to run UID COPY into this
+	// source mailbox instead of STORE \Deleted + UID EXPUNGE. Intended for
+	// servers such as Proton Mail Bridge that forbid UID EXPUNGE on virtual
+	// mailboxes like All Mail while allowing UID COPY to Trash. Requires Delete1.
+	Delete1CopyTo string
+
 	// Delete2 removes destination messages whose source counterpart is gone.
 	//
 	// This is imapsync's --delete2: the destination ends up looking like the
@@ -304,6 +310,9 @@ type Report struct {
 	Skips []folder.Skip
 	// Created are destination mailboxes this run brought into existence.
 	Created []string
+	// Delete1CopyTo is the source mailbox targeted by --delete1-copy-to, or
+	// empty when --delete1 expunges source messages directly.
+	Delete1CopyTo string
 }
 
 // replace swaps in a later attempt at a folder already reported on.
@@ -600,6 +609,9 @@ func (h *health) verdict() error {
 // should not strand the rest of an account. Only a failure to plan the run at
 // all, or cancellation, returns an error.
 func (s *Syncer) Run(ctx context.Context) (Report, error) {
+	if s.opts.Delete1CopyTo != "" && !s.opts.Delete1 {
+		return Report{}, errors.New("--delete1-copy-to requires --delete1")
+	}
 	if s.opts.Delete1 && s.opts.Delete2 {
 		return Report{}, errors.New("--delete1 and --delete2 cannot be used together: deleting copied messages from the source would cause --delete2 to delete them from the destination")
 	}
@@ -620,7 +632,7 @@ func (s *Syncer) Run(ctx context.Context) (Report, error) {
 		return Report{}, err
 	}
 
-	report := Report{Skips: plan.Skips}
+	report := Report{Skips: plan.Skips, Delete1CopyTo: s.opts.Delete1CopyTo}
 	if s.opts.SkipCrossDuplicates && len(plan.Pairs) > 0 {
 		if err := s.buildCrossIndex(ctx); err != nil {
 			return report, err
@@ -2525,15 +2537,38 @@ func (s *Syncer) removeDestDuplicates(ctx context.Context, pair folder.Pair, p *
 // so large folders never produce an oversized IMAP command line.
 const deleteBatch = 1000
 
+func (s *Syncer) deletesSourceFolder(source string) bool {
+	if !s.opts.Delete1 {
+		return false
+	}
+	if s.opts.Delete1CopyTo != "" && sameMailbox(source, s.opts.Delete1CopyTo) {
+		return false
+	}
+	return true
+}
+
+func sameMailbox(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return strings.EqualFold(a, "INBOX") && strings.EqualFold(b, "INBOX")
+}
+
 // deleteSourceCopied removes source messages that are confirmed present on the
 // destination (StateDone with a recorded destination UID).
 //
 // Messages that failed to copy, were filtered out, or are still in flight are
-// never in Mirrored and therefore survive on the source. Requires UIDPLUS on
-// the source so pre-existing \Deleted messages are never purged by plain
-// EXPUNGE.
+// never in Mirrored and therefore survive on the source. Without Delete1CopyTo,
+// this requires UIDPLUS on the source so pre-existing \Deleted messages are
+// never purged by plain EXPUNGE. With Delete1CopyTo, this runs UID COPY to the
+// configured source mailbox instead of expunging.
 func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *prepared, lv *live) (err error) {
 	if !s.opts.Delete1 || p.skipped {
+		return nil
+	}
+	if !s.deletesSourceFolder(pair.Source) {
+		s.log.Info("skipping source copy-to-folder because source matches target",
+			"source", pair.Source, "target", s.opts.Delete1CopyTo)
 		return nil
 	}
 
@@ -2547,9 +2582,20 @@ func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *pr
 		return nil
 	}
 
+	var copiedToTarget map[uint32]struct{}
+	if s.opts.Delete1CopyTo != "" {
+		copiedToTarget, err = s.db.SourceCopiedUIDs(ctx, p.folderID, p.src.UIDValidity, s.opts.Delete1CopyTo)
+		if err != nil {
+			return err
+		}
+	}
+
 	var uids []uint32
 	for _, m := range mirrors {
 		if m.DstUID == 0 {
+			continue
+		}
+		if _, alreadyCopied := copiedToTarget[m.SrcUID]; alreadyCopied {
 			continue
 		}
 		if _, found := slices.BinarySearch(p.live, m.SrcUID); found {
@@ -2579,7 +2625,7 @@ func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *pr
 		return fmt.Errorf("%w: %q had UIDVALIDITY %d and now has %d; it will be resynced on the next run",
 			errRenumbered, pair.Source, p.src.UIDValidity, srcBox.UIDValidity)
 	}
-	if srcBox.ReadOnly {
+	if s.opts.Delete1CopyTo == "" && srcBox.ReadOnly {
 		return fmt.Errorf("source mailbox %q is read-only and cannot be deleted from", pair.Source)
 	}
 
@@ -2601,6 +2647,24 @@ func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *pr
 	}
 
 	for chunk := range slices.Chunk(uids, deleteBatch) {
+		if s.opts.Delete1CopyTo != "" {
+			if err = src.CopyMessages(ctx, chunk, s.opts.Delete1CopyTo); err != nil {
+				return fmt.Errorf("copying %d messages from source %q to %q: %w",
+					len(chunk), pair.Source, s.opts.Delete1CopyTo, err)
+			}
+			// Keep the mirror rows so UIDs that remain visible in the source
+			// mailbox (e.g. Proton Mail Bridge All Mail before Trash is emptied,
+			// or standard IMAP servers) are not re-copied to the destination,
+			// and record them in source_copies so later runs do not UID COPY them again.
+			write, cancel := context.WithTimeout(context.WithoutCancel(ctx), stateWriteGrace)
+			err = s.db.RecordSourceCopied(write, p.folderID, p.src.UIDValidity, chunk, s.opts.Delete1CopyTo)
+			cancel()
+			if err != nil {
+				return err
+			}
+			lv.deletedSource(len(chunk))
+			continue
+		}
 		if err = src.DeleteMessages(ctx, chunk); err != nil {
 			return fmt.Errorf("deleting %d messages from source %q: %w", len(chunk), pair.Source, err)
 		}
@@ -2613,8 +2677,13 @@ func (s *Syncer) deleteSourceCopied(ctx context.Context, pair folder.Pair, p *pr
 		lv.deletedSource(len(chunk))
 	}
 
-	s.log.Info("deleted copied messages from source",
-		"source", pair.Source, "messages", len(uids))
+	if s.opts.Delete1CopyTo != "" {
+		s.log.Info("copied confirmed messages to source folder",
+			"source", pair.Source, "target", s.opts.Delete1CopyTo, "messages", len(uids))
+	} else {
+		s.log.Info("deleted copied messages from source",
+			"source", pair.Source, "messages", len(uids))
+	}
 	return nil
 }
 
@@ -3166,13 +3235,40 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 	}
 	fr.Messages = int(srcBox.NumMessages)
 
+	var copiedToTarget map[uint32]struct{}
+	var row state.Folder
+	if !pair.CreateDest || (s.deletesSourceFolder(pair.Source) && s.opts.Delete1CopyTo != "") {
+		row, err = s.db.EnsureFolder(ctx, s.opts.PairID, pair.Source, pair.Dest)
+		if err != nil {
+			return fr, fmt.Errorf("reading folder state: %w", err)
+		}
+		if s.deletesSourceFolder(pair.Source) && s.opts.Delete1CopyTo != "" {
+			copiedToTarget, err = s.db.SourceCopiedUIDs(ctx, row.ID, srcBox.UIDValidity, s.opts.Delete1CopyTo)
+			if err != nil {
+				return fr, fmt.Errorf("reading source-copied messages: %w", err)
+			}
+		}
+	}
+	countUncopied := func(list []uint32) int {
+		if len(copiedToTarget) == 0 {
+			return len(list)
+		}
+		n := 0
+		for _, uid := range list {
+			if _, ok := copiedToTarget[uid]; !ok {
+				n++
+			}
+		}
+		return n
+	}
+
 	if pair.CreateDest {
 		// The mailbox does not exist yet, so there is no per-folder state to
-		// consult. When no search, filter, or cross-folder duplicate check is
-		// active, every source message would be copied.
-		if s.crossIndex == nil && !s.filter.Active() && s.opts.SourceSearch.IsZero() {
+		// consult. When no search, filter, cross-folder duplicate check, or
+		// prior source-copy history is active, every source message would be copied.
+		if s.crossIndex == nil && !s.filter.Active() && s.opts.SourceSearch.IsZero() && len(copiedToTarget) == 0 {
 			fr.Copied = fr.Messages
-			if s.opts.Delete1 {
+			if s.deletesSourceFolder(pair.Source) {
 				fr.DeletedSource = fr.Copied
 			}
 			return fr, nil
@@ -3186,19 +3282,16 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 			return fr, err
 		}
 		fr.Copied = len(todo)
-		if err := s.dryRunFilterAndCrossDup(ctx, src, pair.Dest, nil, todo, &fr); err != nil {
+		kept, err := s.dryRunFilterAndCrossDup(ctx, src, pair.Dest, nil, todo, &fr)
+		if err != nil {
 			return fr, err
 		}
-		if s.opts.Delete1 {
-			fr.DeletedSource = fr.Copied
+		if s.deletesSourceFolder(pair.Source) {
+			fr.DeletedSource = countUncopied(kept)
 		}
 		return fr, nil
 	}
 
-	row, err := s.db.EnsureFolder(ctx, s.opts.PairID, pair.Source, pair.Dest)
-	if err != nil {
-		return fr, fmt.Errorf("reading folder state: %w", err)
-	}
 	known, err := s.db.SyncedUIDs(ctx, row.ID, srcBox.UIDValidity)
 	if err != nil {
 		return fr, fmt.Errorf("reading recorded messages: %w", err)
@@ -3229,8 +3322,10 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 				continue
 			}
 			fr.AlreadyDone++
-			if s.opts.Delete1 {
-				already = append(already, uid)
+			if s.deletesSourceFolder(pair.Source) {
+				if _, copied := copiedToTarget[uid]; !copied {
+					already = append(already, uid)
+				}
 			}
 		case state.StateGone:
 			fr.Vanished++
@@ -3257,10 +3352,11 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 		}
 	}
 
-	if err := s.dryRunFilterAndCrossDup(ctx, src, pair.Dest, unclaimedAdoptable, todo, &fr); err != nil {
+	kept, err := s.dryRunFilterAndCrossDup(ctx, src, pair.Dest, unclaimedAdoptable, todo, &fr)
+	if err != nil {
 		return fr, err
 	}
-	if s.opts.Delete1 {
+	if s.deletesSourceFolder(pair.Source) {
 		if !s.opts.SourceSearch.IsZero() && len(already) > 0 {
 			if already, err = s.searchedInto(ctx, src, already, func(int) {}); err != nil {
 				return fr, err
@@ -3271,7 +3367,7 @@ func (s *Syncer) dryRunFolder(ctx context.Context, pair folder.Pair) (_ FolderRe
 				return fr, err
 			}
 		}
-		fr.DeletedSource = len(already) + fr.Copied + fr.Adopted
+		fr.DeletedSource = len(already) + countUncopied(kept)
 	}
 
 	if s.opts.Delete2 {
@@ -3381,12 +3477,12 @@ func (s *Syncer) dryRunVerify(ctx context.Context, pair folder.Pair, folderID in
 // todo is the list the caller counted as Copied, handed over rather than
 // recomputed, so that the preview and the count it adjusts cannot come to
 // disagree about which messages this folder would copy.
-func (s *Syncer) dryRunFilterAndCrossDup(ctx context.Context, src imapx.Conn, destFolder string, unclaimedAdoptable map[string]int, todo []uint32, fr *FolderReport) error {
+func (s *Syncer) dryRunFilterAndCrossDup(ctx context.Context, src imapx.Conn, destFolder string, unclaimedAdoptable map[string]int, todo []uint32, fr *FolderReport) ([]uint32, error) {
 	if !s.filter.Active() && s.crossIndex == nil {
-		return nil
+		return todo, nil
 	}
 	if len(todo) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	var fields []string
@@ -3398,10 +3494,11 @@ func (s *Syncer) dryRunFilterAndCrossDup(ctx context.Context, src imapx.Conn, de
 		fields = []string{"Date"}
 	}
 
+	kept := make([]uint32, 0, len(todo))
 	for chunk := range slices.Chunk(todo, batchSize) {
 		metas, err := src.FetchMeta(ctx, chunk, fields)
 		if err != nil {
-			return fmt.Errorf("fetching message metadata: %w", err)
+			return nil, fmt.Errorf("fetching message metadata: %w", err)
 		}
 		for _, m := range metas {
 			if s.filter.Active() && !s.filter.Wants(m.Size, ident.SentDate(m.Header), m.InternalDate, s.started) {
@@ -3415,16 +3512,19 @@ func (s *Syncer) dryRunFilterAndCrossDup(ctx context.Context, src imapx.Conn, de
 					unclaimedAdoptable[id.Digest]--
 					fr.Copied--
 					fr.Adopted++
+					kept = append(kept, m.UID)
 					continue
 				}
 				if !s.crossIndex.claimForDryRun(id, destFolder) {
 					fr.Copied--
 					fr.CrossDuplicates++
+					continue
 				}
 			}
+			kept = append(kept, m.UID)
 		}
 	}
-	return nil
+	return kept, nil
 }
 
 // dryRunDeletions works out what a real run would remove, and says so without

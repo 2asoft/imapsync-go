@@ -250,6 +250,7 @@ func TestAReadOnlyStoreRefusesEveryWrite(t *testing.T) {
 		"SubscribeFolder": c.SubscribeFolder(t.Context(), "Arkiv"),
 		"StoreFlags":      c.StoreFlags(t.Context(), uids[0], []string{"\\Deleted"}),
 		"DeleteMessages":  c.DeleteMessages(t.Context(), uids),
+		"CopyMessages":    c.CopyMessages(t.Context(), uids, "Trash"),
 	}
 	_, writes["Append"] = c.Append(t.Context(), "Arkiv", imapx.AppendMessage{
 		Size: int64(len(testMessage("three", "three@example.test"))),

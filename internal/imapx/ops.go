@@ -86,6 +86,7 @@ type SyncOps interface {
 	FetchFlags(ctx context.Context, changedSince uint64) ([]FlagSet, error)
 	StoreFlags(ctx context.Context, uid uint32, flags []string) error
 	DeleteMessages(ctx context.Context, uids []uint32) error
+	CopyMessages(ctx context.Context, uids []uint32, destMailbox string) error
 }
 
 // FlagSet is one message's flags, as the server currently has them.
@@ -689,6 +690,32 @@ func (c *conn) DeleteMessages(ctx context.Context, uids []uint32) error {
 			err = gerr
 		}
 		return fmt.Errorf("expunging %d messages: %w", len(uids), err)
+	}
+	return nil
+}
+
+// CopyMessages copies the named messages from the selected mailbox to
+// destMailbox using UID COPY.
+func (c *conn) CopyMessages(ctx context.Context, uids []uint32, destMailbox string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("copying %d messages to %q: %w", len(uids), destMailbox, err)
+	}
+	if len(uids) == 0 {
+		return nil
+	}
+	if destMailbox == "" {
+		return errors.New("copying messages: destination mailbox is empty")
+	}
+
+	set := toUIDSet(uids)
+	stop, cause := c.guard(ctx)
+	_, err := c.c.Copy(set, destMailbox).Wait()
+	stop()
+	if err != nil {
+		if gerr := cause(); gerr != nil {
+			err = gerr
+		}
+		return fmt.Errorf("copying %d messages to %q: %w", len(uids), destMailbox, err)
 	}
 	return nil
 }
